@@ -66,6 +66,7 @@ from autometashape.core.alignment_hygiene import (
 from autometashape.core.crs_utils import (
     crs_linear_unit_to_meters,
     crs_vertical_unit_to_meters,
+    is_compound_or_geoid_crs,
     is_georeferenced_crs,
     is_linear_crs,
     is_local_or_engineering_crs,
@@ -152,9 +153,7 @@ def _is_local_or_unreferenced_crs(crs: Any) -> bool:
 
 def _is_metric_raster_crs(crs: Any) -> bool:
     """Return True if ``crs`` uses linear horizontal units (projected CRS or LOCAL_CS)."""
-    if crs is None:
-        return True
-    return is_linear_crs(crs)
+    return crs is not None and is_linear_crs(crs)
 
 
 def _scale_resolution_to_crs_units(resolution_m: float, crs: Any) -> float:
@@ -216,17 +215,23 @@ def _managed_pipeline_resources(fn):
     return _wrapper
 
 
-def _select_metric_projection(chunk: Any, asset_label: str) -> tuple[Any, Any, bool]:
+def _select_metric_projection(chunk: Any, asset_label: str, preserve_vertical: bool = False) -> tuple[Any, Any, bool]:
     """Select a projected metric OrthoProjection for DEM/Orthomosaic generation.
 
-    Returns ``(proj, target_crs, is_metric)``. Uses circular antimeridian-safe longitude and
+    Returns ``(proj, target_crs, is_metric)``. Uses circular antimeridian-safe median longitude and
     median latitude across enabled GPS cameras (falling back to enabled GCP markers) and leaves
-    LOCAL_CS / unreferenced chunks untouched.
+    LOCAL_CS / unreferenced chunks untouched. When ``preserve_vertical=True``, compound/geoid
+    vertical datums are preserved instead of being stripped by a pure 2D EPSG override.
     """
     proj_cls = getattr(Metashape, "OrthoProjection", None) if Metashape is not None else None
     proj = proj_cls() if proj_cls is not None else None
     target_crs = getattr(chunk, "crs", None)
-    if target_crs and not is_projected_crs(target_crs) and not _is_local_or_unreferenced_crs(target_crs):
+    if (
+        target_crs
+        and not is_projected_crs(target_crs)
+        and not _is_local_or_unreferenced_crs(target_crs)
+        and not (preserve_vertical and is_compound_or_geoid_crs(target_crs))
+    ):
         lons: list[float] = []
         lats: list[float] = []
         for cam in getattr(chunk, "cameras", None) or []:
@@ -303,7 +308,10 @@ def _select_metric_projection(chunk: Any, asset_label: str) -> tuple[Any, Any, b
             sin_sum = sum(math.sin(math.radians(v)) for v in lons)
             cos_sum = sum(math.cos(math.radians(v)) for v in lons)
             if abs(sin_sum) > 1e-12 or abs(cos_sum) > 1e-12:
-                med_lon = math.degrees(math.atan2(sin_sum, cos_sum))
+                mean_lon = math.degrees(math.atan2(sin_sum, cos_sum))
+                unwrapped_offsets = sorted(((v - mean_lon + 180.0) % 360.0) - 180.0 for v in lons)
+                med_off = unwrapped_offsets[len(unwrapped_offsets) // 2]
+                med_lon = ((mean_lon + med_off + 180.0) % 360.0) - 180.0
             else:
                 lons.sort()
                 med_lon = lons[len(lons) // 2]
@@ -486,6 +494,13 @@ def _has_complete_depth_maps(chunk: Any) -> tuple[bool, int]:
         depth_count = 1
     if depth_count <= 0:
         return False, 0
+    meta_obj = getattr(chunk, "meta", None)
+    try:
+        if meta_obj is not None and "_autometashape_done_depth_maps" in meta_obj:
+            if str(meta_obj["_autometashape_done_depth_maps"]).strip() != "1":
+                return False, depth_count
+    except Exception:
+        pass
     cameras = getattr(chunk, "cameras", None) or []
     aligned_enabled = sum(1 for cam in cameras if getattr(cam, "transform", None) and getattr(cam, "enabled", True))
     min_required = max(2, int(0.5 * aligned_enabled)) if aligned_enabled >= 2 else 1
@@ -573,9 +588,7 @@ def _infer_reference_csv_format(ref_path: str) -> tuple[str, str, int]:
                 header_line = stripped
                 break
     if not header_line:
-        raise ValueError(
-            f"Reference file '{ref_path}' has no header row; pass --reference-columns explicitly."
-        )
+        raise ValueError(f"Reference file '{ref_path}' has no header row; pass --reference-columns explicitly.")
 
     delimiter = ""
     parts: list[str] = []
@@ -588,9 +601,7 @@ def _infer_reference_csv_format(ref_path: str) -> tuple[str, str, int]:
         parts = [p.strip() for p in header_line.split()]
         delimiter = " "
     if len(parts) < 3:
-        raise ValueError(
-            f"Reference header in '{ref_path}' is ambiguous ({header_line!r}); pass --reference-columns."
-        )
+        raise ValueError(f"Reference header in '{ref_path}' is ambiguous ({header_line!r}); pass --reference-columns.")
 
     cols: list[str] = []
     seen_codes: set[str] = set()
@@ -623,44 +634,94 @@ def _import_reference_safely(
     create_markers: bool = False,
 ) -> None:
     """Import XML or delimited CSV/TXT GCP/camera references without silently guessing column layout."""
+
+    def _ref_snapshot(
+        cam_obj: Any,
+    ) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None, bool]:
+        ref = getattr(cam_obj, "reference", None)
+        if ref is None:
+            return None, None, False
+        loc = getattr(ref, "location", None)
+        loc_t = None
+        if loc is not None:
+            try:
+                loc_t = (float(loc.x), float(loc.y), float(loc.z))
+            except Exception:
+                loc_t = None
+        acc = getattr(ref, "accuracy", None)
+        acc_t = None
+        if acc is not None:
+            try:
+                acc_t = (float(acc.x), float(acc.y), float(acc.z))
+            except Exception:
+                acc_t = None
+        return loc_t, acc_t, bool(getattr(ref, "enabled", False))
+
+    def _cam_ref_key(cam_obj: Any, fallback_idx: int) -> Any:
+        raw_k = getattr(cam_obj, "key", None)
+        if isinstance(raw_k, (int, str)):
+            return raw_k
+        return ("idx", fallback_idx)
+
+    cams_before = list(getattr(chunk, "cameras", None) or [])
+    pre_refs: dict[Any, tuple[tuple[float, float, float] | None, tuple[float, float, float] | None, bool]] = {}
+    for idx, cam in enumerate(cams_before):
+        ckey = _cam_ref_key(cam, idx)
+        if ckey in pre_refs:
+            ckey = ("idx", idx)
+        pre_refs[ckey] = _ref_snapshot(cam)
+
     ext = os.path.splitext(ref_path)[1].lower()
     if ext == ".xml" and hasattr(getattr(Metashape, "ReferenceFormat", None), "ReferenceFormatXML"):
         chunk.importReference(path=ref_path, format=Metashape.ReferenceFormat.ReferenceFormatXML)
-        return
+    else:
+        fmt_csv = getattr(getattr(Metashape, "ReferenceFormat", None), "ReferenceFormatCSV", None)
+        eff_cols = columns.strip() if isinstance(columns, str) else ""
+        eff_delim = delimiter if isinstance(delimiter, str) else ""
+        eff_skip = int(skip_rows or 0)
+        if not eff_cols:
+            inferred_cols, inferred_delim, inferred_skip = _infer_reference_csv_format(ref_path)
+            eff_cols = inferred_cols
+            if not eff_delim:
+                eff_delim = inferred_delim
+            if eff_skip == 0:
+                eff_skip = inferred_skip
 
-    fmt_csv = getattr(getattr(Metashape, "ReferenceFormat", None), "ReferenceFormatCSV", None)
-    eff_cols = columns.strip() if isinstance(columns, str) else ""
-    eff_delim = delimiter if isinstance(delimiter, str) else ""
-    eff_skip = int(skip_rows or 0)
-    if not eff_cols:
-        inferred_cols, inferred_delim, inferred_skip = _infer_reference_csv_format(ref_path)
-        eff_cols = inferred_cols
-        if not eff_delim:
-            eff_delim = inferred_delim
-        if eff_skip == 0:
-            eff_skip = inferred_skip
+        imp_kwargs: dict[str, Any] = {
+            "path": ref_path,
+            "format": fmt_csv,
+            "columns": eff_cols,
+            "skip_rows": eff_skip,
+        }
+        if eff_delim:
+            imp_kwargs["delimiter"] = eff_delim
+        if crs_str and str(crs_str).strip() and hasattr(Metashape, "CoordinateSystem"):
+            imp_kwargs["crs"] = Metashape.CoordinateSystem(str(crs_str).strip())
+        if create_markers:
+            imp_kwargs["create_markers"] = True
 
-    imp_kwargs: dict[str, Any] = {
-        "path": ref_path,
-        "format": fmt_csv,
-        "columns": eff_cols,
-        "skip_rows": eff_skip,
-    }
-    if eff_delim:
-        imp_kwargs["delimiter"] = eff_delim
-    if crs_str and str(crs_str).strip() and hasattr(Metashape, "CoordinateSystem"):
-        imp_kwargs["crs"] = Metashape.CoordinateSystem(str(crs_str).strip())
-    if create_markers:
-        imp_kwargs["create_markers"] = True
+        try:
+            chunk.importReference(**imp_kwargs)
+        except TypeError:
+            chunk.importReference(path=ref_path, format=fmt_csv)
 
-    try:
-        chunk.importReference(**imp_kwargs)
-    except TypeError:
-        chunk.importReference(path=ref_path, format=fmt_csv)
-
-    for cam in getattr(chunk, "cameras", None) or []:
-        ref = getattr(cam, "reference", None)
-        if ref is not None and getattr(ref, "location", None) is not None and hasattr(cam, "meta"):
+    cams_after = list(getattr(chunk, "cameras", None) or [])
+    for idx, cam in enumerate(cams_after):
+        new_loc, new_acc, new_enabled = _ref_snapshot(cam)
+        if new_loc is None and new_acc is None:
+            continue
+        ckey = _cam_ref_key(cam, idx)
+        old_snap = pre_refs.get(ckey) if ckey in pre_refs else pre_refs.get(("idx", idx))
+        if old_snap is None:
+            was_added_or_updated = True
+        else:
+            old_loc, old_acc, old_enabled = old_snap
+            was_added_or_updated = (
+                (new_loc is not None and new_loc != old_loc)
+                or (new_acc is not None and new_acc != old_acc)
+                or (not old_enabled and new_enabled)
+            )
+        if was_added_or_updated and hasattr(cam, "meta"):
             try:
                 cam.meta["_autometashape_external_ref"] = "1"
             except Exception:
@@ -890,6 +951,30 @@ def save_checkpoint(doc, target_path=None):
     return doc.chunk
 
 
+def _get_chunk_meta(chunk_obj: Any, key: str) -> str:
+    """Safely read a string metadata entry from a Metashape Chunk or mock."""
+    meta_obj = getattr(chunk_obj, "meta", None) if chunk_obj is not None else None
+    if meta_obj is None:
+        return ""
+    try:
+        if key in meta_obj:
+            return str(meta_obj[key]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _set_chunk_meta(chunk_obj: Any, key: str, value: str) -> None:
+    """Safely write a string metadata entry to a Metashape Chunk or mock."""
+    meta_obj = getattr(chunk_obj, "meta", None) if chunk_obj is not None else None
+    if meta_obj is None:
+        return
+    try:
+        meta_obj[key] = value
+    except Exception:
+        pass
+
+
 def resolve_checkpoint_chunk(doc: Any) -> tuple[Any, int, bool]:
     """Safely resolve the active chunk and aligned camera count from a loaded checkpoint document.
 
@@ -910,7 +995,11 @@ def resolve_checkpoint_chunk(doc: Any) -> tuple[Any, int, bool]:
     canonical_chunk = None
     canonical_count = 0
 
-    for c in chunks:
+    non_icp_chunks = [c for c in chunks if not str(getattr(c, "label", "") or "").startswith("_ICP_")]
+    if not non_icp_chunks:
+        return None, 0, False
+
+    for c in non_icp_chunks:
         cameras = getattr(c, "cameras", None) or []
         count = sum(1 for cam in cameras if getattr(cam, "transform", None) and getattr(cam, "enabled", True))
         if getattr(c, "label", None) == "Production_Reconstruction":
@@ -926,7 +1015,7 @@ def resolve_checkpoint_chunk(doc: Any) -> tuple[Any, int, bool]:
         aligned_count = canonical_count
     else:
         # 2. Fall back to chunk with highest count of aligned cameras
-        prod_chunk = best_chunk or canonical_chunk or chunks[0]
+        prod_chunk = best_chunk or canonical_chunk or non_icp_chunks[0]
         aligned_count = max_count if best_chunk is not None else canonical_count
 
     if prod_chunk is not None and hasattr(doc, "chunk"):
@@ -1532,6 +1621,21 @@ def run_reconstruction(
         classify_ground = False
     if close_holes is None:
         close_holes = False
+    eff_points_spacing = float(points_spacing or 0.02)
+    if is_auto and abs(eff_points_spacing - 0.02) < 1e-6 and isinstance(survey_physics, dict):
+        try:
+            span_m = float(survey_physics.get("horizontal_span_m") or 0.0)
+        except (TypeError, ValueError):
+            span_m = 0.0
+        if math.isfinite(span_m) and span_m > 300.0:
+            eff_points_spacing = max(eff_points_spacing, round(min(0.25, span_m / 10000.0), 3))
+        try:
+            raw_gsd_cm = survey_physics.get("gsd_cm")
+            gsd_cm_val = float(raw_gsd_cm) if raw_gsd_cm is not None else 0.0
+        except (TypeError, ValueError):
+            gsd_cm_val = 0.0
+        if math.isfinite(gsd_cm_val) and gsd_cm_val > 2.0:
+            eff_points_spacing = max(eff_points_spacing, round(min(0.25, gsd_cm_val / 100.0), 3))
 
     print("=========================================================================")
     if preset == "custom":
@@ -2078,8 +2182,34 @@ def run_reconstruction(
             except Exception:
                 pass
             resolved_chunk, aligned_count, can_resume = resolve_checkpoint_chunk(doc)
-            if not can_resume or resolved_chunk is None:
-                if resolved_chunk is None:
+            orphan_icp = [
+                c
+                for c in getattr(doc, "chunks", None) or []
+                if str(getattr(c, "label", "") or "").startswith("_ICP_") and c is not resolved_chunk
+            ]
+            finalized_flag = _get_chunk_meta(resolved_chunk, "_autometashape_alignment_finalized")
+            interrupted_icp = bool(
+                can_resume
+                and resolved_chunk is not None
+                and (
+                    finalized_flag == "0"
+                    or (
+                        orphan_icp
+                        and finalized_flag != "1"
+                        and not _has_complete_depth_maps(resolved_chunk)[0]
+                        and not _has_valid_mesh(resolved_chunk)
+                    )
+                )
+            )
+            if not can_resume or resolved_chunk is None or interrupted_icp:
+                if interrupted_icp:
+                    print(
+                        f"  [Resume Guard] Detected interrupted alignment/ICP checkpoint "
+                        f"(finalized={finalized_flag or 'unset'}, orphan_icp={len(orphan_icp)}). "
+                        "Restarting cleanly from Step 1.",
+                        flush=True,
+                    )
+                elif resolved_chunk is None:
                     print(
                         "  [Checkpoint] Project contains no valid chunks or cameras. Initializing fresh project.",
                         flush=True,
@@ -2098,6 +2228,15 @@ def run_reconstruction(
                 chunk = doc.addChunk()
                 chunk.label = "Production_Reconstruction"
             else:
+                if orphan_icp and hasattr(doc, "remove"):
+                    try:
+                        doc.remove(orphan_icp)
+                        print(
+                            f"  [Resume Guard] Cleaned up {len(orphan_icp)} orphaned temporary ICP chunk(s).",
+                            flush=True,
+                        )
+                    except Exception:
+                        pass
                 chunk = resolved_chunk
                 print(
                     f"  Successfully loaded project with {len(chunk.cameras)} cameras ({aligned_count} aligned).",
@@ -2302,6 +2441,7 @@ def run_reconstruction(
                             compute_block_backbone_score(
                                 list(getattr(c, "cameras", None) or []),
                                 metric_crs=_is_metric_crs(getattr(c, "crs", None)),
+                                crs=getattr(c, "crs", None),
                             )[0],
                             len(getattr(c, "cameras", None) or []),
                         ),
@@ -2316,6 +2456,7 @@ def run_reconstruction(
 
                 # Step 2: Feature Detection & Matching per chunk
                 for idx, c in enumerate(created_chunks):
+                    _set_chunk_meta(c, "_autometashape_alignment_finalized", "0")
                     emit_ipc_stage("match", f"GPU Feature Matching for Chunk {idx + 1}/{len(created_chunks)}")
                     print(
                         f"\n[2/7] GPU Feature Matching for Chunk {idx + 1}/{len(created_chunks)} "
@@ -2335,9 +2476,7 @@ def run_reconstruction(
                         filter_stationary_points=filter_stationary_points,
                         guided_matching=guided_matching,
                     )
-                    print(
-                        f"  Matching finished for '{c.label}' in {(time.time() - t_match) / 60:.2f} min.", flush=True
-                    )
+                    print(f"  Matching finished for '{c.label}' in {(time.time() - t_match) / 60:.2f} min.", flush=True)
 
                 # Step 3: Camera Alignment per chunk
                 for idx, c in enumerate(created_chunks):
@@ -2349,6 +2488,8 @@ def run_reconstruction(
                     )
                     t_align = time.time()
                     c.alignCameras(adaptive_fitting=adaptive_fitting)
+                    if not adaptive_fitting:
+                        zero_unstable_lens_params(c)
                     aligned_count = sum(1 for cam in c.cameras if cam.transform and cam.enabled)
                     enabled_count = sum(1 for cam in c.cameras if cam.enabled)
                     print(
@@ -2380,6 +2521,7 @@ def run_reconstruction(
                         compute_block_backbone_score(
                             [cam for cam in c.cameras if cam.transform and cam.enabled],
                             metric_crs=_is_metric_crs(getattr(c, "crs", None)),
+                            crs=getattr(c, "crs", None),
                         )[0],
                         sum(1 for cam in c.cameras if cam.transform and cam.enabled),
                     ),
@@ -2415,6 +2557,12 @@ def run_reconstruction(
                                 downscale=align_downscale,
                                 keypoint_limit=keypoint_limit,
                             )
+                            for sec_chunk in aligned_chunks:
+                                if sec_chunk is anchor_chunk:
+                                    continue
+                                for cam in getattr(sec_chunk, "cameras", None) or []:
+                                    if getattr(cam, "reference", None) is not None:
+                                        cam.reference.enabled = False
                             print("  [Chunk Alignment] Point-Based RANSAC ICP chunk alignment succeeded!", flush=True)
                         except Exception as e_align:
                             fb_method = 1 if has_shared_markers else (2 if has_shared_cams else None)
@@ -2529,6 +2677,12 @@ def run_reconstruction(
                                 downscale=align_downscale,
                                 keypoint_limit=keypoint_limit,
                             )
+                            for sec_chunk in aligned_chunks:
+                                if sec_chunk is anchor_chunk:
+                                    continue
+                                for cam in getattr(sec_chunk, "cameras", None) or []:
+                                    if getattr(cam, "reference", None) is not None:
+                                        cam.reference.enabled = False
                             print("  [Chunk Alignment] Point-Based RANSAC ICP chunk alignment succeeded!", flush=True)
                         except Exception as e_align:
                             print(
@@ -2560,6 +2714,9 @@ def run_reconstruction(
                 doc.chunk = doc.chunks[-1]
                 chunk = doc.chunk
                 chunk.label = "Production_Reconstruction"
+                if not adaptive_fitting:
+                    zero_unstable_lens_params(chunk)
+                _set_chunk_meta(chunk, "_autometashape_alignment_finalized", "1")
                 for old_c in list(created_chunks):
                     if old_c != chunk:
                         try:
@@ -2755,7 +2912,7 @@ def run_reconstruction(
                     ghosting_filter=ghosting_filter,
                     rebake_texture=rebake_texture,
                     filter_tiepoints=filter_tiepoints,
-                    points_spacing=points_spacing,
+                    points_spacing=eff_points_spacing,
                     filter_point_confidence=filter_point_confidence,
                     build_contours=build_contours,
                     contour_interval=contour_interval,
@@ -3179,6 +3336,7 @@ def run_reconstruction(
             if not align_photos:
                 print("\n[INFO] Photo feature matching and camera alignment skipped by workflow selection.", flush=True)
             else:
+                _set_chunk_meta(chunk, "_autometashape_alignment_finalized", "0")
                 emit_ipc_stage("match", "Executing GPU Feature Matching")
                 print(
                     f"\n[2/7] Executing GPU Feature Matching (Downscale: {align_downscale}, Keypoints: {keypoint_limit:,}, Tiepoints: {tiepoint_limit:,})...",
@@ -3270,7 +3428,67 @@ def run_reconstruction(
                 if not adaptive_fitting:
                     zero_unstable_lens_params(chunk)
 
-                if filter_tiepoints:
+                if alignment_hygiene and not cluster_enabled:
+                    audit_res = classify_and_quarantine_islands(chunk)
+                    unaligned_groups = (
+                        find_unaligned_overlapping_groups(
+                            chunk,
+                            main_keys=set(audit_res.get("main_island") or []),
+                            excluded_keys=set(audit_res.get("quarantined_keys") or []),
+                        )
+                        if icp_bridge
+                        else []
+                    )
+                    if icp_bridge and (audit_res.get("bridge_candidates") or unaligned_groups):
+                        chunk, _icp_stats = bridge_disconnected_islands(
+                            doc=doc,
+                            chunk=chunk,
+                            audit_result=audit_res,
+                            unaligned_groups=unaligned_groups,
+                            anchor_z0=hygiene_z0_info.get("anchor_z0"),
+                            network_path=network_path,
+                            images_dir=images_dir,
+                            output_dir=target_network_output or output_dir,
+                            psx_out=psx_out,
+                            align_downscale=align_downscale,
+                            rolling_shutter=bool(rolling_shutter),
+                            filter_stationary_points=filter_stationary_points,
+                            guided_matching=guided_matching,
+                            scratch_root=resolved_scratch or None,
+                            keypoint_limit=keypoint_limit,
+                            keypoint_limit_per_mpx=keypoint_limit_per_mpx,
+                            tiepoint_limit=tiepoint_limit,
+                            run_gradual_selection=bool(filter_tiepoints),
+                            adaptive_fitting=bool(adaptive_fitting),
+                        )
+                        if filter_tiepoints and (
+                            not (_icp_stats or {}).get("triggered") or (_icp_stats or {}).get("runtime_missing")
+                        ):
+                            usgs_stats = filter_tie_points(chunk, adaptive_fitting=adaptive_fitting)
+                    else:
+                        quarantined_unbridged = 0
+                        if (not icp_bridge) and audit_res.get("bridge_candidates"):
+                            by_key = {c.key: c for c in chunk.cameras}
+                            for comp in audit_res["bridge_candidates"]:
+                                for k in comp:
+                                    cam = by_key.get(k)
+                                    if cam is not None:
+                                        cam.transform = None
+                                        cam.enabled = False
+                                        if getattr(cam, "reference", None) is not None:
+                                            cam.reference.enabled = False
+                                        quarantined_unbridged += 1
+                        if filter_tiepoints:
+                            usgs_stats = filter_tie_points(chunk, adaptive_fitting=adaptive_fitting)
+                        elif quarantined_unbridged > 0:
+                            try:
+                                optimize_cameras_no_k4(chunk, tiepoint_covariance=True)
+                            except Exception as e_opt_q:
+                                print(
+                                    f"  [Alignment Hygiene] Post-quarantine optimization warning: {e_opt_q}",
+                                    flush=True,
+                                )
+                elif filter_tiepoints:
                     cleaned_on_cluster = False
                     if cluster_enabled:
                         try:
@@ -3293,53 +3511,12 @@ def run_reconstruction(
                         usgs_stats = filter_tie_points(chunk, adaptive_fitting=adaptive_fitting)
                 else:
                     print(
-                        "  [Gradual Selection] Tie-point cleaning and camera re-optimization skipped (--no-filter-tiepoints).",
+                        "  [Gradual Selection] Tie-point cleaning and camera re-optimization skipped "
+                        "(--no-filter-tiepoints).",
                         flush=True,
                     )
 
-                if alignment_hygiene and not cluster_enabled:
-                    audit_res = classify_and_quarantine_islands(chunk)
-                    if icp_bridge:
-                        unaligned_groups = find_unaligned_overlapping_groups(
-                            chunk,
-                            main_keys=set(audit_res.get("main_island") or []),
-                            excluded_keys=set(audit_res.get("quarantined_keys") or []),
-                        )
-                        chunk, _icp_stats = bridge_disconnected_islands(
-                            doc=doc,
-                            chunk=chunk,
-                            audit_result=audit_res,
-                            unaligned_groups=unaligned_groups,
-                            anchor_z0=hygiene_z0_info.get("anchor_z0"),
-                            network_path=network_path,
-                            images_dir=images_dir,
-                            output_dir=target_network_output or output_dir,
-                            psx_out=psx_out,
-                            align_downscale=align_downscale,
-                            rolling_shutter=bool(rolling_shutter),
-                            filter_stationary_points=filter_stationary_points,
-                            guided_matching=guided_matching,
-                            scratch_root=resolved_scratch or None,
-                            keypoint_limit=keypoint_limit,
-                            keypoint_limit_per_mpx=keypoint_limit_per_mpx,
-                            tiepoint_limit=tiepoint_limit,
-                        )
-                    elif audit_res.get("bridge_candidates"):
-                        # If ICP bridge is explicitly disabled, quarantine unbridged overlapping islands cleanly
-                        by_key = {c.key: c for c in chunk.cameras}
-                        for comp in audit_res["bridge_candidates"]:
-                            for k in comp:
-                                cam = by_key.get(k)
-                                if cam is not None:
-                                    cam.transform = None
-                                    cam.enabled = False
-                        try:
-                            optimize_cameras_no_k4(chunk, tiepoint_covariance=True)
-                        except Exception as e_opt_q:
-                            print(
-                                f"  [Alignment Hygiene] Post-quarantine optimization warning: {e_opt_q}",
-                                flush=True,
-                            )
+                _set_chunk_meta(chunk, "_autometashape_alignment_finalized", "1")
 
         if crop_method == "manual":
             print("\n[3b/7] Manual Bounding Box Crop selected: Auto-crop skipped.", flush=True)
@@ -3370,7 +3547,12 @@ def run_reconstruction(
                     cropped_on_cluster = False
 
             if not cropped_on_cluster:
-                if crop_method == "gps-square":
+                if _get_chunk_meta(chunk, "_autometashape_icp_merged_bounds") == "1":
+                    print(
+                        "  [Auto-Crop] Preserving expanded 3D scene bounding box computed by Stage-4 ICP bridge.",
+                        flush=True,
+                    )
+                elif crop_method == "gps-square":
                     auto_crop_camera_gps_square(chunk, padding=crop_padding)
                 else:
                     auto_crop_to_main_structure(chunk, padding=crop_padding)
@@ -3420,6 +3602,7 @@ def run_reconstruction(
                 flush=True,
             )
             t_depth = time.time()
+            _set_chunk_meta(chunk, "_autometashape_done_depth_maps", "0")
             depth_computed = False
             if cluster_enabled:
                 try:
@@ -3444,6 +3627,7 @@ def run_reconstruction(
                     filter_mode=filter_mode_arg,
                     reuse_depth=False,
                 )
+            _set_chunk_meta(chunk, "_autometashape_done_depth_maps", "1")
             print(f"  Depth maps completed in {(time.time() - t_depth) / 60:.2f} min.", flush=True)
             chunk = _save_stage_checkpoint(psx_out)
             print(f"[CHECKPOINT] Saved depth maps checkpoint to: {psx_out}", flush=True)
@@ -3469,8 +3653,10 @@ def run_reconstruction(
         changed = False
         if not target_ch or not target_ch.point_cloud:
             return False
-        if filter_point_confidence and filter_point_confidence > 0 and (
-            not only_pending or not _chunk_op_done(target_ch, "_autometashape_done_pc_conf")
+        if (
+            filter_point_confidence
+            and filter_point_confidence > 0
+            and (not only_pending or not _chunk_op_done(target_ch, "_autometashape_done_pc_conf"))
         ):
             print(f"  Filtering low-confidence points (< {filter_point_confidence})...", flush=True)
             try:
@@ -3571,7 +3757,14 @@ def run_reconstruction(
                 chunk = _save_stage_checkpoint(psx_out)
         else:
             emit_ipc_stage("point_cloud", "Generating Dense Point Cloud from Depth Maps")
-            print("\n[4b/7] Generating Dense Point Cloud from Depth Maps (RGB Colors + Confidence)...", flush=True)
+            if eff_points_spacing != float(points_spacing or 0.02):
+                print(
+                    f"\n[4b/7] Generating Dense Point Cloud from Depth Maps "
+                    f"(Adaptive mega-site spacing={eff_points_spacing:.3f}m)...",
+                    flush=True,
+                )
+            else:
+                print("\n[4b/7] Generating Dense Point Cloud from Depth Maps (RGB Colors + Confidence)...", flush=True)
             t_pc = time.time()
             pc_computed = False
             if cluster_enabled:
@@ -3581,7 +3774,7 @@ def run_reconstruction(
                     t_p.point_colors = True
                     t_p.point_confidence = True
                     t_p.uniform_sampling = True
-                    t_p.points_spacing = points_spacing
+                    t_p.points_spacing = eff_points_spacing
                     t_p.keep_depth = True
                     pc_computed = dispatch_cluster_task(
                         t_p, "Generating Dense Point Cloud from Depth Maps", "point_cloud"
@@ -3600,7 +3793,7 @@ def run_reconstruction(
                     point_colors=True,
                     point_confidence=True,
                     uniform_sampling=True,
-                    points_spacing=points_spacing,
+                    points_spacing=eff_points_spacing,
                     keep_depth=True,
                 )
             pc_count = (
@@ -3617,6 +3810,8 @@ def run_reconstruction(
 
             chunk = _save_stage_checkpoint(psx_out)
             print(f"[CHECKPOINT] Saved dense point cloud checkpoint to: {psx_out}", flush=True)
+
+    build_errors: list[str] = []
 
     # Step 5: High-Precision Arbitrary Surface Meshing
     if not build_mesh:
@@ -3744,6 +3939,7 @@ def run_reconstruction(
                     flush=True,
                 )
             else:
+                build_errors.append("Mesh:missing model after buildModel")
                 print(
                     f"  [WARNING] Mesh build finished in {(time.time() - t_mesh) / 60:.2f} min with no active chunk.model.",
                     flush=True,
@@ -3874,9 +4070,7 @@ def run_reconstruction(
                     Metashape.DataSource.DepthMapsData
                     if _has_complete_depth_maps(chunk)[0]
                     else (
-                        Metashape.DataSource.ModelData
-                        if _has_valid_mesh(chunk)
-                        else Metashape.DataSource.DepthMapsData
+                        Metashape.DataSource.ModelData if _has_valid_mesh(chunk) else Metashape.DataSource.DepthMapsData
                     )
                 )
                 tiled_computed = False
@@ -3939,7 +4133,7 @@ def run_reconstruction(
                 emit_ipc_stage("dem", "Building Digital Elevation Model (DEM/DSM)")
                 print("\n[7b/7] Building Digital Elevation Model (DEM/DSM)...", flush=True)
                 t_dem = time.time()
-                proj, target_crs, _ = _select_metric_projection(chunk, "DEM")
+                proj, target_crs, _ = _select_metric_projection(chunk, "DEM", preserve_vertical=True)
                 if _has_dense_points(chunk):
                     dem_source = Metashape.DataSource.PointCloudData
                 elif _has_complete_depth_maps(chunk)[0]:
@@ -3978,29 +4172,37 @@ def run_reconstruction(
                 print("\n[7b/7] Reusing existing Digital Elevation Model from checkpoint.", flush=True)
 
             if (not cluster_enabled) and export_dem:
-                dem_out = os.path.join(output_dir, f"{project_name}_dem.tif")
-                print(f"\n[7b/7] [EXPORT] Exporting GeoTIFF DEM to: {dem_out}...", flush=True)
-                comp = Metashape.ImageCompression()
-                comp.tiff_compression = Metashape.ImageCompression.TiffCompression.TiffCompressionLZW
-                comp.tiff_big = True
-                chunk.exportRaster(
-                    path=dem_out,
-                    source_data=Metashape.DataSource.ElevationData,
-                    image_format=Metashape.ImageFormat.ImageFormatTIFF,
-                    image_compression=comp,
-                    save_world=True,
-                )
-                print(
-                    f"  [7b/7] [EXPORT] Saved GeoTIFF DEM: {dem_out} ({os.path.getsize(dem_out) / (1024 * 1024):.2f} MB)",
-                    flush=True,
-                )
-                dem_exported_locally = True
+                try:
+                    dem_out = os.path.join(output_dir, f"{project_name}_dem.tif")
+                    print(f"\n[7b/7] [EXPORT] Exporting GeoTIFF DEM to: {dem_out}...", flush=True)
+                    comp = Metashape.ImageCompression()
+                    comp.tiff_compression = Metashape.ImageCompression.TiffCompression.TiffCompressionLZW
+                    comp.tiff_big = True
+                    chunk.exportRaster(
+                        path=dem_out,
+                        source_data=Metashape.DataSource.ElevationData,
+                        image_format=Metashape.ImageFormat.ImageFormatTIFF,
+                        image_compression=comp,
+                        save_world=True,
+                    )
+                    print(
+                        f"  [7b/7] [EXPORT] Saved GeoTIFF DEM: {dem_out} "
+                        f"({os.path.getsize(dem_out) / (1024 * 1024):.2f} MB)",
+                        flush=True,
+                    )
+                    dem_exported_locally = True
+                except Exception as e_dem_exp:
+                    print(
+                        f"  [7b/7] [WARNING] Primary DEM export failed ({e_dem_exp}); will retry in Step 7 fallback.",
+                        flush=True,
+                    )
             else:
                 print(
                     "  [7b/7] [INFO] DEM saved in project checkpoint. GeoTIFF file export skipped as requested.",
                     flush=True,
                 )
         except Exception as e_dem:
+            build_errors.append(f"DEM:{e_dem}")
             print(f"  [7b/7] [WARNING] DEM generation/export encountered an issue: {e_dem}. Continuing...", flush=True)
 
     # Step 7b2: Topographic Contour Vectors
@@ -4008,11 +4210,15 @@ def run_reconstruction(
     contours_export_err = ""
     if build_contours and getattr(chunk, "elevation", None) is not None:
         try:
-            vert_unit_m = crs_vertical_unit_to_meters(getattr(chunk, "crs", None))
+            elev_obj = getattr(chunk, "elevation", None)
+            elev_crs = (
+                getattr(elev_obj, "crs", None)
+                or getattr(getattr(elev_obj, "projection", None), "crs", None)
+                or getattr(chunk, "crs", None)
+            )
+            vert_unit_m = crs_vertical_unit_to_meters(elev_crs)
             interval_crs = (
-                contour_interval / vert_unit_m
-                if (vert_unit_m > 0.0 and contour_interval > 0.0)
-                else contour_interval
+                contour_interval / vert_unit_m if (vert_unit_m > 0.0 and contour_interval > 0.0) else contour_interval
             )
             print(f"\n[7b2/7] Generating Topographic Contours (Interval: {contour_interval}m)...", flush=True)
             t_cnt = time.time()
@@ -4138,9 +4344,7 @@ def run_reconstruction(
             export_ortho_res = eff_ortho_res if (eff_ortho_res > 0 and ortho_crs_is_metric) else 0.0
             if (not cluster_enabled) and export_ortho:
                 ortho_out = os.path.join(output_dir, f"{project_name}_orthomosaic.tif")
-                res_label = (
-                    f"{eff_ortho_res * 100:.1f} cm/px" if export_ortho_res > 0 else "native GSD"
-                )
+                res_label = f"{eff_ortho_res * 100:.1f} cm/px" if export_ortho_res > 0 else "native GSD"
                 print(f"\n[7c/7] [EXPORT] Exporting GeoTIFF Orthomosaic ({res_label}) to: {ortho_out}...", flush=True)
                 comp = Metashape.ImageCompression()
                 comp.tiff_compression = Metashape.ImageCompression.TiffCompression.TiffCompressionLZW
@@ -4169,6 +4373,7 @@ def run_reconstruction(
                     flush=True,
                 )
         except Exception as e_ortho:
+            build_errors.append(f"Ortho:{e_ortho}")
             print(
                 f"  [7c/7] [WARNING] Orthomosaic generation/export encountered an issue: {e_ortho}. Continuing...",
                 flush=True,
@@ -4183,9 +4388,7 @@ def run_reconstruction(
     obj_out = os.path.join(output_dir, f"{project_name}.obj")
     has_baked_texture = _get_model_texture_page_count(getattr(chunk, "model", None)) > 0
     pc_export_crs = (
-        _select_point_cloud_export_crs(chunk, "Point Cloud")
-        if (export_point_cloud or export_tie_points)
-        else None
+        _select_point_cloud_export_crs(chunk, "Point Cloud") if (export_point_cloud or export_tie_points) else None
     )
     cur_om = getattr(chunk, "orthomosaic", None)
     active_om_crs = (
@@ -4374,11 +4577,11 @@ def run_reconstruction(
                 save_normals=True,
                 save_colors=True,
             )
-            export_succeeded += 1
             print(
                 f"  [7/7] [EXPORT] Saved binary GLB: {glb_out} ({os.path.getsize(glb_out) / (1024 * 1024):.2f} MB)",
                 flush=True,
             )
+            export_succeeded += 1
         except Exception as e_glb:
             export_errors.append(f"GLB:{e_glb}")
             print(f"  [7/7] [WARNING] GLB export issue: {e_glb}", flush=True)
@@ -4401,12 +4604,12 @@ def run_reconstruction(
                 save_normals=True,
                 save_colors=True,
             )
-            export_succeeded += 1
             print(
                 f"  [7/7] [EXPORT] Saved Wavefront OBJ ({fmt_lower.upper()} textures): "
                 f"{obj_out} ({os.path.getsize(obj_out) / (1024 * 1024):.2f} MB)",
                 flush=True,
             )
+            export_succeeded += 1
         except Exception as e_obj:
             export_errors.append(f"OBJ:{e_obj}")
             print(f"  [7/7] [WARNING] OBJ export issue: {e_obj}", flush=True)
@@ -4430,11 +4633,11 @@ def run_reconstruction(
                 image_compression=comp,
                 save_world=True,
             )
-            export_succeeded += 1
             print(
                 f"  [7/7] [EXPORT] Saved GeoTIFF DEM: {dem_out} ({os.path.getsize(dem_out) / (1024 * 1024):.2f} MB)",
                 flush=True,
             )
+            export_succeeded += 1
         except Exception as e_dem:
             export_errors.append(f"DEM:{e_dem}")
             print(f"  [7/7] [WARNING] DEM fallback export issue: {e_dem}", flush=True)
@@ -4457,12 +4660,12 @@ def run_reconstruction(
             if export_ortho_res > 0:
                 fb_ortho_kwargs["resolution"] = export_ortho_res
             chunk.exportRaster(**fb_ortho_kwargs)
-            export_succeeded += 1
             print(
                 f"  [7/7] [EXPORT] Saved GeoTIFF Orthomosaic: {ortho_out} "
                 f"({os.path.getsize(ortho_out) / (1024 * 1024):.2f} MB)",
                 flush=True,
             )
+            export_succeeded += 1
         except Exception as e_ortho:
             export_errors.append(f"Ortho:{e_ortho}")
             print(f"  [7/7] [WARNING] Orthomosaic fallback export issue: {e_ortho}", flush=True)
@@ -4501,10 +4704,10 @@ def run_reconstruction(
                 save_normals=True,
                 save_colors=True,
             )
-            export_succeeded += 1
             print(
                 f"  [7/7] [EXPORT] Saved FBX: {fbx_out} ({os.path.getsize(fbx_out) / (1024 * 1024):.2f} MB)", flush=True
             )
+            export_succeeded += 1
         except Exception as e_fbx:
             export_errors.append(f"FBX:{e_fbx}")
             print(f"  [7/7] [WARNING] FBX export issue: {e_fbx}", flush=True)
@@ -4515,10 +4718,10 @@ def run_reconstruction(
         print(f"  [7/7] [EXPORT] Exporting Stanford PLY to: {ply_out}...", flush=True)
         try:
             chunk.exportModel(ply_out, format=Metashape.ModelFormat.ModelFormatPLY, save_normals=True, save_colors=True)
-            export_succeeded += 1
             print(
                 f"  [7/7] [EXPORT] Saved PLY: {ply_out} ({os.path.getsize(ply_out) / (1024 * 1024):.2f} MB)", flush=True
             )
+            export_succeeded += 1
         except Exception as e_ply:
             export_errors.append(f"PLY:{e_ply}")
             print(f"  [7/7] [WARNING] PLY export issue: {e_ply}", flush=True)
@@ -4529,10 +4732,10 @@ def run_reconstruction(
         print(f"  [7/7] [EXPORT] Exporting AutoCAD DXF to: {dxf_out}...", flush=True)
         try:
             chunk.exportModel(dxf_out, format=Metashape.ModelFormat.ModelFormatDXF, save_normals=True)
-            export_succeeded += 1
             print(
                 f"  [7/7] [EXPORT] Saved DXF: {dxf_out} ({os.path.getsize(dxf_out) / (1024 * 1024):.2f} MB)", flush=True
             )
+            export_succeeded += 1
         except Exception as e_dxf:
             export_errors.append(f"DXF:{e_dxf}")
             print(f"  [7/7] [WARNING] DXF export issue: {e_dxf}", flush=True)
@@ -4550,11 +4753,11 @@ def run_reconstruction(
             if pc_export_crs is not None:
                 tp_kwargs["crs"] = pc_export_crs
             chunk.exportPointCloud(**tp_kwargs)
-            export_succeeded += 1
             print(
                 f"  [7/7] [EXPORT] Saved Tie Points: {tp_out} ({os.path.getsize(tp_out) / (1024 * 1024):.2f} MB)",
                 flush=True,
             )
+            export_succeeded += 1
         except Exception as e_tp:
             export_errors.append(f"TiePoints:{e_tp}")
             print(f"  [7/7] [WARNING] Tie points export issue: {e_tp}", flush=True)
@@ -4583,12 +4786,12 @@ def run_reconstruction(
                 if pc_export_crs is not None:
                     pc_kwargs["crs"] = pc_export_crs
                 chunk.exportPointCloud(**pc_kwargs)
-                export_succeeded += 1
                 print(
                     f"  [7d/7] [EXPORT] Saved Dense Point Cloud: {pc_out} "
                     f"({os.path.getsize(pc_out) / (1024 * 1024):.2f} MB)",
                     flush=True,
                 )
+                export_succeeded += 1
             except Exception as e_pc:
                 export_errors.append(f"PointCloud:{e_pc}")
                 print(f"  [7d/7] [WARNING] Dense point cloud export issue: {e_pc}. Continuing...", flush=True)
@@ -4612,17 +4815,61 @@ def run_reconstruction(
                 title=rep_title,
                 description="AutoMetashape Autonomous Photogrammetry Pipeline",
             )
-            export_succeeded += 1
             print(
                 f"  [7e/7] [EXPORT] Saved Quality Report: {report_out} ({os.path.getsize(report_out) / (1024 * 1024):.2f} MB)",
                 flush=True,
             )
+            export_succeeded += 1
         except Exception as e_rep:
             export_errors.append(f"Report:{e_rep}")
             print(f"  [7e/7] [WARNING] PDF Report export encountered an issue: {e_rep}. Continuing...", flush=True)
 
+    if not cluster_exported:
+        if export_glb and chunk.model is None:
+            export_attempted += 1
+            export_errors.append("GLB:missing mesh model")
+        if export_obj and chunk.model is None:
+            export_attempted += 1
+            export_errors.append("OBJ:missing mesh model")
+        if export_fbx and chunk.model is None:
+            export_attempted += 1
+            export_errors.append("FBX:missing mesh model")
+        if export_ply and chunk.model is None:
+            export_attempted += 1
+            export_errors.append("PLY:missing mesh model")
+        if export_dxf and chunk.model is None:
+            export_attempted += 1
+            export_errors.append("DXF:missing mesh model")
+        if export_dem and (not dem_exported_locally) and getattr(chunk, "elevation", None) is None:
+            export_attempted += 1
+            export_errors.append("DEM:missing elevation asset")
+        if export_ortho and (not ortho_exported_locally) and getattr(chunk, "orthomosaic", None) is None:
+            export_attempted += 1
+            export_errors.append("Ortho:missing orthomosaic asset")
+        if export_point_cloud and not _has_dense_points(chunk):
+            export_attempted += 1
+            export_errors.append("PointCloud:missing dense point cloud")
+        if export_tie_points and getattr(chunk, "tie_points", None) is None:
+            export_attempted += 1
+            export_errors.append("TiePoints:missing tie_points asset")
+        if (
+            build_contours
+            and (not contours_exported_ok)
+            and (not contours_export_err)
+            and getattr(chunk, "elevation", None) is None
+        ):
+            export_attempted += 1
+            export_errors.append("Contours:missing elevation asset")
+
     if has_any_export and (not cluster_exported) and export_attempted > 0 and export_succeeded == 0:
         raise RuntimeError(f"All requested local deliverable exports failed: {'; '.join(export_errors)}")
+    if has_any_export and (not cluster_exported) and export_errors:
+        raise RuntimeError(
+            f"Incomplete local deliverable export ({export_succeeded}/{export_attempted} succeeded): "
+            f"{'; '.join(export_errors)}"
+        )
+    if build_errors:
+        raise RuntimeError(f"Requested deliverable build stage(s) failed: {'; '.join(build_errors)}")
 
     chunk = _save_stage_checkpoint(psx_out)
     print(f"  [7/7] [EXPORT] Saved Metashape Pro Native Project: {psx_out}", flush=True)

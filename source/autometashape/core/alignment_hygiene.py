@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 from collections import defaultdict, deque
 from typing import Any
 
@@ -25,9 +26,11 @@ from autometashape.core.crs_utils import (
     classify_crs,
     crs_linear_unit_to_meters,
     crs_vertical_unit_to_meters,
+    delta_to_local_enu_m,
     is_linear_crs,
+    project_pts_to_local_enu_m,
 )
-from autometashape.core.telemetry import calculate_haversine_meters
+from autometashape.core.sim3_math import fit_sim3_umeyama_3d, jacobi_eig_sym3, mat3_det
 
 try:
     import Metashape
@@ -115,8 +118,18 @@ def zero_unstable_lens_params(chunk: Any) -> int:
 
 
 def optimize_cameras_no_k4(chunk: Any, tiepoint_covariance: bool = False) -> None:
-    """Run clean bundle adjustment with k4, b1, b2, and adaptive_fitting strictly disabled."""
+    """Run clean bundle adjustment with b1, b2, and adaptive_fitting off (k4 only on wide optics)."""
     zero_unstable_lens_params(chunk)
+    sensors = getattr(chunk, "sensors", None) or []
+    has_wide_model = any(
+        not getattr(s, "fixed", False)
+        and (
+            "fisheye" in str(getattr(s, "type", "") or "").lower()
+            or "spherical" in str(getattr(s, "type", "") or "").lower()
+            or "cylindrical" in str(getattr(s, "type", "") or "").lower()
+        )
+        for s in sensors
+    )
     chunk.optimizeCameras(
         fit_f=True,
         fit_cx=True,
@@ -126,7 +139,7 @@ def optimize_cameras_no_k4(chunk: Any, tiepoint_covariance: bool = False) -> Non
         fit_k1=True,
         fit_k2=True,
         fit_k3=True,
-        fit_k4=False,
+        fit_k4=has_wide_model,
         fit_p1=True,
         fit_p2=True,
         adaptive_fitting=False,
@@ -309,6 +322,43 @@ def sanitize_camera_gps(chunk: Any, max_jump_m: float = 5000.0) -> dict[str, int
                 kept.append((cam, xv, yv, zv))
         valid_cams = kept
 
+    # 1D vertical Z-outlier check (handles corrupt altitude tags at valid horizontal lon/lat)
+    if len(valid_cams) >= 5 and max_jump_m > 0.0:
+        vert_scale = crs_vertical_unit_to_meters(crs) if crs is not None else 1.0
+        if is_geocentric:
+            zs_m = [math.sqrt(xv * xv + yv * yv + zv * zv) - 6371000.0 for _c, xv, yv, zv in valid_cams]
+        else:
+            zs_m = [zv * vert_scale for _c, _xv, _yv, zv in valid_cams]
+        med_z = _median(zs_m)
+        mad_z = _median([abs(z - med_z) for z in zs_m])
+        z_gap = min(float(max_jump_m), max(500.0, 10.0 * mad_z))
+        # Group valid_cams by 1D sorted vertical gap so authentic elevated ledges (>=15%) survive
+        z_ordered = sorted(range(len(valid_cams)), key=lambda idx: zs_m[idx])
+        z_comps: list[list[int]] = [[z_ordered[0]]]
+        for idx in z_ordered[1:]:
+            if (zs_m[idx] - zs_m[z_comps[-1][-1]]) > z_gap:
+                z_comps.append([idx])
+            else:
+                z_comps[-1].append(idx)
+        if len(z_comps) > 1:
+            min_keep_z = max(3, int(0.15 * len(valid_cams)))
+            largest_zc = max(z_comps, key=len)
+            z_keep_indices: set[int] = set()
+            for zc in z_comps:
+                if len(zc) >= min_keep_z:
+                    z_keep_indices.update(zc)
+            if not z_keep_indices:
+                z_keep_indices.update(largest_zc)
+            if len(z_keep_indices) < len(valid_cams):
+                kept_z: list[tuple[Any, float, float, float]] = []
+                for idx, item in enumerate(valid_cams):
+                    if idx not in z_keep_indices:
+                        item[0].reference.enabled = False
+                        outlier_disabled += 1
+                    else:
+                        kept_z.append(item)
+                valid_cams = kept_z
+
     if null_disabled or outlier_disabled:
         print(
             f"  [Alignment Hygiene] Sanitized GPS priors: disabled {null_disabled} Null-Island/invalid "
@@ -329,7 +379,12 @@ def _is_camera_rtk_or_high_precision(
     vert_unit_m: float = 1.0,
     horiz_unit_m: float = 1.0,
 ) -> bool:
-    """Return True if an enabled camera carries an RTK Fixed flag or sub-meter reference accuracy."""
+    """Return True if an enabled camera carries an RTK Fixed flag or sub-meter reference accuracy.
+
+    Metashape always stores ``cam.reference.accuracy`` in meters regardless of CRS units;
+    ``vert_unit_m`` and ``horiz_unit_m`` are accepted for signature compatibility only.
+    """
+    _ = vert_unit_m, horiz_unit_m
     if not getattr(cam, "enabled", True):
         return False
     photo = getattr(cam, "photo", None)
@@ -342,43 +397,28 @@ def _is_camera_rtk_or_high_precision(
     if acc is not None:
         ax = _parse_float(getattr(acc, "x", None))
         az = _parse_float(getattr(acc, "z", None))
-        if ax is not None and az is not None and (ax * horiz_unit_m) <= 0.5 and (az * vert_unit_m) <= 1.0:
+        if ax is not None and az is not None and ax <= 0.5 and az <= 1.0:
             return True
     return False
 
 
 def _is_rtk_fixed_survey(cameras: list[Any], crs: Any = None) -> bool:
-    """Return True only if the majority of all enabled cameras hold RTK/PPK high-precision priors."""
+    """Return True only when virtually every enabled camera is RTK/PPK high-precision.
+
+    Mixed RTK + non-RTK consumer surveys must NOT take the pure-RTK shortcut so non-RTK
+    cameras still get their consumer barometer datum normalized onto the RTK anchor.
+    """
+    _ = crs
     enabled_cams = [cam for cam in cameras if getattr(cam, "enabled", True)]
-    total_enabled = max(1, len(enabled_cams))
-    vert_unit_m = crs_vertical_unit_to_meters(crs) if crs is not None else 1.0
-    horiz_unit_m = crs_linear_unit_to_meters(crs) if (crs is not None and _is_metric_crs(crs)) else 1.0
-    rtk_tagged = 0
-    rtk_fixed = 0
-    high_prec_acc = 0
-    acc_checked = 0
-    for cam in enabled_cams:
-        photo = getattr(cam, "photo", None)
-        meta = getattr(photo, "meta", None) if photo else None
-        flag = get_camera_meta(meta, "DJI/RtkFlag")
-        if flag is not None:
-            rtk_tagged += 1
-            if str(flag).strip() in _RTK_FIXED_FLAGS:
-                rtk_fixed += 1
-        ref = getattr(cam, "reference", None)
-        acc = getattr(ref, "accuracy", None) if ref is not None else None
-        if acc is not None:
-            ax = _parse_float(getattr(acc, "x", None))
-            az = _parse_float(getattr(acc, "z", None))
-            if ax is not None and az is not None:
-                acc_checked += 1
-                if _is_camera_rtk_or_high_precision(cam, vert_unit_m=vert_unit_m, horiz_unit_m=horiz_unit_m):
-                    high_prec_acc += 1
-    if rtk_tagged >= 5 and (rtk_fixed / total_enabled) >= 0.5:
+    if not enabled_cams:
+        return False
+    rtk_count = sum(1 for cam in enabled_cams if _is_camera_rtk_or_high_precision(cam))
+    non_rtk_count = len(enabled_cams) - rtk_count
+    if rtk_count < 5:
+        return False
+    if non_rtk_count == 0:
         return True
-    if acc_checked >= 5 and (high_prec_acc / total_enabled) >= 0.5:
-        return True
-    return False
+    return (rtk_count / len(enabled_cams)) >= 0.98 and non_rtk_count < 3
 
 
 def _camera_session_id(cam: Any) -> tuple[str, str]:
@@ -428,42 +468,77 @@ def _cluster_z0_entries(
     return clusters
 
 
-def _project_cams_xy_meters(
+def _project_cams_enu_m(
     cams: list[Any],
+    crs: Any = None,
     metric_crs: bool = False,
     unit_to_m: float = 1.0,
-) -> tuple[float, float, list[tuple[Any, float, float]]] | None:
-    """Compute block median reference ``(ref_x, ref_y)`` and local East/North meters for valid GPS cameras."""
-    coords: list[tuple[Any, float, float]] = []
+) -> tuple[tuple[float, float, float], list[tuple[Any, float, float]]] | None:
+    """Compute local tangent East/North meters using ``crs`` (including geocentric ECEF)."""
+    is_geocentric = crs is not None and classify_crs(crs) == "geocentric"
+    coords3: list[tuple[Any, float, float, float]] = []
     for cam in cams:
         ref = getattr(cam, "reference", None)
         if ref is None or not getattr(ref, "enabled", True) or getattr(ref, "location", None) is None:
             continue
-        xv = _parse_float(getattr(ref.location, "x", None))
-        yv = _parse_float(getattr(ref.location, "y", None))
-        if xv is not None and yv is not None and (metric_crs or not (abs(xv) < 1e-4 and abs(yv) < 1e-4)):
-            coords.append((cam, xv, yv))
-    if len(coords) < 2:
+        loc = ref.location
+        xv = _parse_float(getattr(loc, "x", None))
+        yv = _parse_float(getattr(loc, "y", None))
+        zv = _parse_float(getattr(loc, "z", None))
+        if xv is None or yv is None:
+            continue
+        if is_geocentric:
+            if zv is None or math.sqrt(xv * xv + yv * yv + zv * zv) < 1000.0:
+                continue
+            coords3.append((cam, xv, yv, zv))
+        elif metric_crs:
+            coords3.append((cam, xv, yv, zv if zv is not None else 0.0))
+        else:
+            if (abs(xv) < 1e-4 and abs(yv) < 1e-4) or abs(xv) > 180.0 or abs(yv) > 90.0:
+                continue
+            coords3.append((cam, xv, yv, zv if zv is not None else 0.0))
+
+    if len(coords3) < 2:
         return None
-    ref_y = _median([c[2] for c in coords])
+    if crs is not None:
+        frame_info, enu_pts = project_pts_to_local_enu_m(crs, [(x, y, z) for _, x, y, z in coords3])
+        ref_xyz = tuple(float(v) for v in frame_info["ref"])
+        return (ref_xyz[0], ref_xyz[1], ref_xyz[2]), [(cam, enu[0], enu[1]) for (cam, *_), enu in zip(coords3, enu_pts)]
+
+    # Fallback when crs is None (backward compatibility for metric_crs / geographic flags)
+    ref_y = _median([c[2] for c in coords3])
     if metric_crs:
-        ref_x = _median([c[1] for c in coords])
-        projected = [(cam, (xv - ref_x) * unit_to_m, (yv - ref_y) * unit_to_m) for cam, xv, yv in coords]
+        ref_x = _median([c[1] for c in coords3])
+        projected = [(cam, (xv - ref_x) * unit_to_m, (yv - ref_y) * unit_to_m) for cam, xv, yv, _ in coords3]
     else:
         ref_lon_deg = math.degrees(
             math.atan2(
-                sum(math.sin(math.radians(c[1])) for c in coords),
-                sum(math.cos(math.radians(c[1])) for c in coords),
+                sum(math.sin(math.radians(c[1])) for c in coords3),
+                sum(math.cos(math.radians(c[1])) for c in coords3),
             )
         )
-        wrapped = [((c[1] - ref_lon_deg + 180.0) % 360.0) - 180.0 for c in coords]
+        wrapped = [((c[1] - ref_lon_deg + 180.0) % 360.0) - 180.0 for c in coords3]
         ref_x = ((ref_lon_deg + _median(wrapped) + 180.0) % 360.0) - 180.0
         cos_lat = max(1e-3, math.cos(math.radians(ref_y)))
         projected = [
             (cam, (((xv - ref_x + 180.0) % 360.0) - 180.0) * 111320.0 * cos_lat, (yv - ref_y) * 111320.0)
-            for cam, xv, yv in coords
+            for cam, xv, yv, _ in coords3
         ]
-    return ref_x, ref_y, projected
+    return (ref_x, ref_y, 0.0), projected
+
+
+def _project_cams_xy_meters(
+    cams: list[Any],
+    metric_crs: bool = False,
+    unit_to_m: float = 1.0,
+    crs: Any = None,
+) -> tuple[float, float, list[tuple[Any, float, float]]] | None:
+    """Compute block median reference ``(ref_x, ref_y)`` and local East/North meters for valid GPS cameras."""
+    res = _project_cams_enu_m(cams, crs=crs, metric_crs=metric_crs, unit_to_m=unit_to_m)
+    if res is None:
+        return None
+    ref_xyz, projected = res
+    return ref_xyz[0], ref_xyz[1], projected
 
 
 def _score_2d_footprint(
@@ -510,8 +585,9 @@ def compute_block_backbone_score(
     cell_m: float = 25.0,
     unit_to_m: float = 1.0,
     shared_local_step: float | None = None,
+    crs: Any = None,
 ) -> tuple[float, int, int, bool]:
-    """Score a camera block by spatial coverage × sqrt(camera_count) using pure 2D geometry.
+    """Score a camera block by spatial coverage × sqrt(camera_count) using pure 2D/3D-PCA geometry.
 
     Args:
         cameras: Cameras belonging to the block/island/chunk.
@@ -519,6 +595,7 @@ def compute_block_backbone_score(
         cell_m: Primary grid cell resolution in meters for metric blocks.
         unit_to_m: Linear unit conversion factor to meters when ``metric_crs=True``.
         shared_local_step: Optional chunk-wide local grid step for comparing unreferenced islands.
+        crs: Optional Metashape CoordinateSystem (handles geocentric ECEF accurately).
 
     Returns:
         ``(score, eff_cells, n_cams, has_spatial_footprint)``.
@@ -527,9 +604,9 @@ def compute_block_backbone_score(
     if n_cams == 0:
         return (0.0, 0, 0, False)
 
-    proj = _project_cams_xy_meters(cameras, metric_crs=metric_crs, unit_to_m=unit_to_m)
+    proj = _project_cams_enu_m(cameras, crs=crs, metric_crs=metric_crs, unit_to_m=unit_to_m)
     if proj is not None:
-        _rx, _ry, pts_full = proj
+        _rxyz, pts_full = proj
         raw_pts = [(mx, my) for _cam, mx, my in pts_full]
         mask = _inlier_spatial_mask(raw_pts, max_jump_m=5000.0, keep_secondary_components=False)
         inliers = [pt for pt, ok in zip(raw_pts, mask) if ok]
@@ -542,8 +619,8 @@ def compute_block_backbone_score(
             )
             return (eff_cov * math.sqrt(float(n_cams)), eff_cells, n_cams, True)
 
-    # Unreferenced / LOCAL_CS fallback using aligned camera centers
-    centers: list[tuple[float, float]] = []
+    # Unreferenced / LOCAL_CS fallback using 3D PCA onto dominant 2D plane (handles vertical facades too)
+    centers_3d: list[tuple[float, float, float]] = []
     for cam in cameras:
         if getattr(cam, "transform", None) is None:
             continue
@@ -552,21 +629,46 @@ def compute_block_backbone_score(
             continue
         cx = _parse_float(getattr(ctr, "x", None))
         cy = _parse_float(getattr(ctr, "y", None))
+        cz = _parse_float(getattr(ctr, "z", None))
         if cx is not None and cy is not None:
-            centers.append((cx, cy))
-    if len(centers) >= 2:
+            centers_3d.append((cx, cy, cz if cz is not None else 0.0))
+    if len(centers_3d) >= 2:
+        n_c = len(centers_3d)
+        mx = sum(p[0] for p in centers_3d) / n_c
+        my = sum(p[1] for p in centers_3d) / n_c
+        mz = sum(p[2] for p in centers_3d) / n_c
+        cov = [[0.0, 0.0, 0.0] for _ in range(3)]
+        for px, py, pz in centers_3d:
+            dx, dy, dz = px - mx, py - my, pz - mz
+            vec = (dx, dy, dz)
+            for i in range(3):
+                for j in range(3):
+                    cov[i][j] += vec[i] * vec[j]
+        for i in range(3):
+            for j in range(3):
+                cov[i][j] /= n_c
+        _evals, evecs = jacobi_eig_sym3(cov)
+        u_ax = (evecs[0][0], evecs[1][0], evecs[2][0])
+        v_ax = (evecs[0][1], evecs[1][1], evecs[2][1])
+        pca_2d = [
+            (
+                (px - mx) * u_ax[0] + (py - my) * u_ax[1] + (pz - mz) * u_ax[2],
+                (px - mx) * v_ax[0] + (py - my) * v_ax[1] + (pz - mz) * v_ax[2],
+            )
+            for px, py, pz in centers_3d
+        ]
         grid_step = shared_local_step if (shared_local_step is not None and shared_local_step > 1e-6) else None
         if grid_step is None:
-            cxs = [p[0] for p in centers]
-            cys = [p[1] for p in centers]
+            pus = [p[0] for p in pca_2d]
+            pvs = [p[1] for p in pca_2d]
             s_max = max(
-                _percentile(cxs, 0.95) - _percentile(cxs, 0.05),
-                _percentile(cys, 0.95) - _percentile(cys, 0.05),
+                _percentile(pus, 0.95) - _percentile(pus, 0.05),
+                _percentile(pvs, 0.95) - _percentile(pvs, 0.05),
             )
             if s_max > 1e-3:
                 grid_step = max(s_max / 10.0, 1e-3)
         if grid_step is not None:
-            eff_cov, eff_cells = _score_2d_footprint(centers, step=grid_step)
+            eff_cov, eff_cells = _score_2d_footprint(pca_2d, step=grid_step)
             return (eff_cov * math.sqrt(float(n_cams)), eff_cells, n_cams, False)
 
     return (math.sqrt(float(n_cams)), 1, n_cams, False)
@@ -579,6 +681,7 @@ def _evaluate_island_rigidity(
     max_internal_dz_spread_m: float = 6.0,
     max_internal_dxy_spread_m: float = 8.0,
     strong_adj: dict[int, list[int]] | None = None,
+    multi_island: bool = False,
 ) -> dict[str, Any]:
     """Evaluate internal GPS residual consistency and rigidity for a connected camera block."""
     vec_by_k: dict[int, tuple[float, float, float, float]] = {}
@@ -590,24 +693,98 @@ def _evaluate_island_rigidity(
         if vec is not None:
             vec_by_k[k] = vec
 
-    dzs = [v[2] for v in vec_by_k.values()]
-    dxys = [v[3] for v in vec_by_k.values()]
-    if dzs:
+    crs = getattr(chunk, "crs", None)
+    if vec_by_k:
+        dxs = [v[0] for v in vec_by_k.values()]
+        dys = [v[1] for v in vec_by_k.values()]
+        dzs = [v[2] for v in vec_by_k.values()]
+        dxys = [v[3] for v in vec_by_k.values()]
+        med_dx = _median(dxs)
+        med_dy = _median(dys)
         med_dz = _median(dzs)
-        med_dxy = _median(dxys)
-        int_dz_spread = _percentile([abs(v - med_dz) for v in dzs], 0.90)
-        int_dxy_spread = _percentile([abs(v - med_dxy) for v in dxys], 0.90)
+        raw_dz_devs = [abs(v[2] - med_dz) for v in vec_by_k.values()]
+        raw_dxy_devs = [math.hypot(v[0] - med_dx, v[1] - med_dy) for v in vec_by_k.values()]
+        int_dz_spread = _percentile(raw_dz_devs, 0.90)
+        int_dxy_spread = _percentile(raw_dxy_devs, 0.90)
         max_dz = max(abs(v) for v in dzs)
         max_xy = max(dxys)
         p95_dz = _percentile([abs(v) for v in dzs], 0.95)
         p95_xy = _percentile(dxys, 0.95)
+
+        # Pair GPS reference ENU with est_enu = ref_enu + vec for span calculation & Sim(3) detrending
+        paired_locs: list[tuple[float, float, float]] = []
+        paired_vecs: list[tuple[float, float, float, float]] = []
+        for k, vec in vec_by_k.items():
+            cam = by_key.get(k)
+            ref = getattr(cam, "reference", None) if cam is not None else None
+            loc = getattr(ref, "location", None) if ref is not None else None
+            if loc is None:
+                continue
+            lx = _parse_float(getattr(loc, "x", None))
+            ly = _parse_float(getattr(loc, "y", None))
+            lz = _parse_float(getattr(loc, "z", None))
+            if lx is not None and ly is not None and lz is not None:
+                paired_locs.append((lx, ly, lz))
+                paired_vecs.append(vec)
+
+        span_xy_m = 0.0
+        sim3_p95_dz = _percentile(raw_dz_devs, 0.95)
+        sim3_p95_dxy = _percentile(raw_dxy_devs, 0.95)
+        sim3_valid = False
+        if len(paired_locs) >= 3:
+            _finfo, ref_enu = project_pts_to_local_enu_m(crs, paired_locs)
+            ref_es = [p[0] for p in ref_enu]
+            ref_ns = [p[1] for p in ref_enu]
+            span_xy_m = math.hypot(
+                _percentile(ref_es, 0.98) - _percentile(ref_es, 0.02),
+                _percentile(ref_ns, 0.98) - _percentile(ref_ns, 0.02),
+            )
+            if len(paired_locs) >= 6:
+                est_enu = [(rp[0] + v[0], rp[1] + v[1], rp[2] + v[2]) for rp, v in zip(ref_enu, paired_vecs)]
+                mean_re = sum(p[0] for p in ref_enu) / len(ref_enu)
+                mean_rn = sum(p[1] for p in ref_enu) / len(ref_enu)
+                var_xy_ref = sum((p[0] - mean_re) ** 2 + (p[1] - mean_rn) ** 2 for p in ref_enu) / len(ref_enu)
+                mean_e = sum(p[0] for p in est_enu) / len(est_enu)
+                mean_n = sum(p[1] for p in est_enu) / len(est_enu)
+                var_xy_est = sum((p[0] - mean_e) ** 2 + (p[1] - mean_n) ** 2 for p in est_enu) / len(est_enu)
+                min_var_est = 1e-4 if multi_island else 1.0
+                if var_xy_ref > 1.0 and var_xy_est > min_var_est:
+                    try:
+                        t_sim3, sim3_scale, _max_err = fit_sim3_umeyama_3d(est_enu, ref_enu, with_scale=True)
+                        scale_ok = (0.005 <= sim3_scale <= 200.0) if multi_island else (0.90 <= sim3_scale <= 1.10)
+                        if scale_ok:
+                            rot_m = [[t_sim3[r][c] / sim3_scale for c in range(3)] for r in range(3)]
+                            rot_ok = (abs(mat3_det(rot_m) - 1.0) < 1e-2) if multi_island else (rot_m[2][2] >= 0.85)
+                        else:
+                            rot_ok = False
+                        if scale_ok and rot_ok:
+                            err_dzs: list[float] = []
+                            err_dxys: list[float] = []
+                            for sp, dp in zip(est_enu, ref_enu):
+                                px = t_sim3[0][0] * sp[0] + t_sim3[0][1] * sp[1] + t_sim3[0][2] * sp[2] + t_sim3[0][3]
+                                py = t_sim3[1][0] * sp[0] + t_sim3[1][1] * sp[1] + t_sim3[1][2] * sp[2] + t_sim3[1][3]
+                                pz = t_sim3[2][0] * sp[0] + t_sim3[2][1] * sp[1] + t_sim3[2][2] * sp[2] + t_sim3[2][3]
+                                err_dxys.append(math.hypot(px - dp[0], py - dp[1]))
+                                err_dzs.append(abs(pz - dp[2]))
+                            sim3_p95_dz = _percentile(err_dzs, 0.95)
+                            sim3_p95_dxy = _percentile(err_dxys, 0.95)
+                            sim3_valid = True
+                    except ValueError:
+                        pass
     else:
+        med_dx = 0.0
+        med_dy = 0.0
+        med_dz = 0.0
         int_dz_spread = 0.0
         int_dxy_spread = 0.0
         max_dz = 0.0
         max_xy = 0.0
         p95_dz = 0.0
         p95_xy = 0.0
+        sim3_p95_dz = 0.0
+        sim3_p95_dxy = 0.0
+        sim3_valid = False
+        span_xy_m = 0.0
 
     nbr_dz_diffs: list[float] = []
     nbr_dxy_diffs: list[float] = []
@@ -619,24 +796,43 @@ def _evaluate_island_rigidity(
                     nbr_dz_diffs.append(abs(u_vec[2] - v_vec[2]))
                     nbr_dxy_diffs.append(math.hypot(u_vec[0] - v_vec[0], u_vec[1] - v_vec[1]))
 
-    strict_rigid = int_dz_spread <= max_internal_dz_spread_m and int_dxy_spread <= max_internal_dxy_spread_m
+    has_gps = bool(vec_by_k)
+    span_bonus_m = min(6.0, 0.004 * max(0.0, span_xy_m - 200.0))
+    strict_rigid = int_dz_spread <= (max_internal_dz_spread_m + span_bonus_m) and int_dxy_spread <= (
+        max_internal_dxy_spread_m + span_bonus_m
+    )
     smooth_drift_rigid = (
         bool(nbr_dz_diffs)
-        and int_dz_spread <= 15.0
-        and int_dxy_spread <= 12.0
+        and int_dz_spread <= (15.0 + span_bonus_m)
+        and int_dxy_spread <= (12.0 + span_bonus_m)
         and _percentile(nbr_dz_diffs, 0.90) <= 3.5
         and _percentile(nbr_dxy_diffs, 0.90) <= 4.0
     )
-    is_rigid = strict_rigid or smooth_drift_rigid
+    sim3_rigid = (
+        sim3_valid
+        and sim3_p95_dz <= (max_internal_dz_spread_m + span_bonus_m)
+        and sim3_p95_dxy <= (max_internal_dxy_spread_m + span_bonus_m)
+    )
+    is_rigid = strict_rigid or smooth_drift_rigid or sim3_rigid
+    is_catastrophic = (
+        has_gps and (sim3_p95_dz > 25.0 or sim3_p95_dxy > 30.0) and not (strict_rigid or smooth_drift_rigid)
+    )
     return {
-        "gps_count": len(dzs),
+        "gps_count": len(vec_by_k),
+        "has_gps": has_gps,
         "int_dz_spread": int_dz_spread,
         "int_dxy_spread": int_dxy_spread,
         "max_dz": max_dz,
         "max_xy": max_xy,
         "p95_dz": p95_dz,
         "p95_xy": p95_xy,
+        "sim3_p95_dz": sim3_p95_dz,
+        "sim3_p95_dxy": sim3_p95_dxy,
+        "med_dx": med_dx,
+        "med_dy": med_dy,
+        "med_dz": med_dz,
         "is_rigid": is_rigid,
+        "is_catastrophic": is_catastrophic,
     }
 
 
@@ -690,7 +886,7 @@ def _read_z0_applied_map(chunk: Any) -> dict[str, float]:
 def _write_z0_applied_map(chunk: Any, applied_map: dict[str, float]) -> None:
     """Persist applied TakeoffZ0 vertical deltas on chunk object and persistent metadata."""
     try:
-        setattr(chunk, "_autometashape_z0_applied_map", dict(applied_map))
+        chunk._autometashape_z0_applied_map = dict(applied_map)
     except Exception:
         pass
     c_meta = getattr(chunk, "meta", None)
@@ -793,44 +989,48 @@ def normalize_flight_takeoff_z0(
                 anchor_cams_xy = rtk_cams
             else:
                 min_anchor_cams = min(5, max(2, len(z0_entries) // 10)) if len(z0_entries) >= 6 else 1
-                high_alt = [
-                    cs for cs in cluster_stats if cs["med_ra"] >= 25.0 and cs["count"] >= min_anchor_cams
-                ]
                 min_count_pool = [cs for cs in cluster_stats if cs["count"] >= min_anchor_cams]
-                pool = high_alt if high_alt else (min_count_pool if min_count_pool else cluster_stats)
+                base_pool = min_count_pool if min_count_pool else cluster_stats
+                scored_pool = [
+                    (
+                        cs,
+                        compute_block_backbone_score(
+                            cs["cams"], metric_crs=metric_crs, unit_to_m=horiz_unit_m, crs=crs
+                        )[0],
+                    )
+                    for cs in base_pool
+                ]
+                best_base_score = max(s for _cs, s in scored_pool)
+                high_alt = [(cs, s) for cs, s in scored_pool if cs["med_ra"] >= 25.0 and s >= 0.4 * best_base_score]
+                pool = high_alt if high_alt else scored_pool
                 anchor_cs = max(
                     pool,
-                    key=lambda cs: (
-                        compute_block_backbone_score(
-                            cs["cams"], metric_crs=metric_crs, unit_to_m=horiz_unit_m
-                        )[0],
-                        round(cs["med_ra"] / 5.0),
-                    ),
-                )
+                    key=lambda item: (item[1], round(item[0]["med_ra"] / 5.0)),
+                )[0]
                 ref_z0 = anchor_cs["med_z0"]
                 anchor_label = anchor_cs["label"]
                 anchor_cams_xy = anchor_cs["cams"]
         else:
             anchor_label = "external_anchor"
 
-        anchor_xy_bounds: tuple[float, float, float, float, float, float] | None = None
+        anchor_xy_bounds: tuple[tuple[float, float, float], float, float, float, float] | None = None
         ov_margin_m = 200.0
         if anchor_z0_override is None and anchor_cams_xy:
-            proj_a = _project_cams_xy_meters(anchor_cams_xy, metric_crs=metric_crs, unit_to_m=horiz_unit_m)
+            proj_a = _project_cams_enu_m(anchor_cams_xy, crs=crs, metric_crs=metric_crs, unit_to_m=horiz_unit_m)
             if proj_a is not None:
-                a_rx, a_ry, a_pts = proj_a
+                a_rxyz, a_pts = proj_a
                 a_xs = [p[1] for p in a_pts]
                 a_ys = [p[2] for p in a_pts]
                 a_min_x, a_max_x = min(a_xs), max(a_xs)
                 a_min_y, a_max_y = min(a_ys), max(a_ys)
                 anchor_diag_m = math.hypot(a_max_x - a_min_x, a_max_y - a_min_y)
                 ov_margin_m = max(200.0, 2.0 * anchor_diag_m)
-                anchor_xy_bounds = (a_rx, a_ry, a_min_x, a_max_x, a_min_y, a_max_y)
+                anchor_xy_bounds = (a_rxyz, a_min_x, a_max_x, a_min_y, a_max_y)
 
         shifted_cams = 0
         for idx, cs in enumerate(cluster_stats, 1):
             dz_med = ref_z0 - cs["med_z0"]
-            if anchor_z0_override is None and abs(dz_med) > 60.0:
+            if abs(dz_med) > 60.0:
                 print(
                     f"  [Alignment Hygiene] [WARNING] Skipping TakeoffZ0 shift on '{cs['label']}' "
                     f"(|dz0|={abs(dz_med):.1f}m > 60m — likely distinct terrain/rooftop launch).",
@@ -839,11 +1039,21 @@ def normalize_flight_takeoff_z0(
                 skipped_clusters.append((cs, dz_med))
                 continue
             if anchor_z0_override is None and cs is not anchor_cs and anchor_xy_bounds is not None:
-                a_rx, a_ry, a_min_x, a_max_x, a_min_y, a_max_y = anchor_xy_bounds
+                a_rxyz, a_min_x, a_max_x, a_min_y, a_max_y = anchor_xy_bounds
                 c_xys = [
                     xy
                     for cl_cam in cs["cams"]
-                    if (xy := _cam_xy_meters(cl_cam, a_rx, a_ry, metric_crs=metric_crs, unit_to_m=horiz_unit_m))
+                    if (
+                        xy := _cam_xy_meters(
+                            cl_cam,
+                            a_rxyz[0],
+                            a_rxyz[1],
+                            metric_crs=metric_crs,
+                            unit_to_m=horiz_unit_m,
+                            crs=crs,
+                            ref_z=a_rxyz[2],
+                        )
+                    )
                     is not None
                 ]
                 if c_xys:
@@ -907,10 +1117,9 @@ def normalize_flight_takeoff_z0(
             )
 
     if set_anisotropic_accuracy:
-        scale_xy = horiz_unit_m if (crs is not None and metric_crs and horiz_unit_m > 0.0) else 1.0
-        scale_z = vert_unit_m if (crs is not None and metric_crs and vert_unit_m > 0.0) else 1.0
-        xy_set = xy_accuracy_m / scale_xy
-        z_set = z_accuracy_m / scale_z
+        # Metashape stores reference.accuracy and chunk.camera_location_accuracy strictly in meters
+        xy_set = xy_accuracy_m
+        z_set = z_accuracy_m
         if has_any_rtk:
             for e_cam in eligible_cams:
                 e_ref = getattr(e_cam, "reference", None)
@@ -921,9 +1130,9 @@ def normalize_flight_takeoff_z0(
 
         for sk_cs, sk_dz in skipped_clusters:
             if abs(sk_dz) > z_accuracy_m:
-                loosen_z = max(z_accuracy_m, abs(sk_dz)) / scale_z
+                loosen_z = max(z_accuracy_m, abs(sk_dz))
                 for sk_cam in sk_cs["cams"]:
-                    if _is_camera_rtk_or_high_precision(sk_cam, vert_unit_m=vert_unit_m, horiz_unit_m=horiz_unit_m):
+                    if _is_camera_rtk_or_high_precision(sk_cam):
                         continue
                     sk_ref = getattr(sk_cam, "reference", None)
                     if sk_ref is not None:
@@ -952,23 +1161,14 @@ def _compute_camera_gps_residual_vec(chunk: Any, camera: Any) -> tuple[float, fl
     try:
         ref_loc = ref.location
         est = crs.project(matrix.mulp(camera.center))
-        vert_scale = crs_vertical_unit_to_meters(crs)
-        if classify_crs(crs) == "geocentric":
-            dx = float(est.x - ref_loc.x)
-            dy = float(est.y - ref_loc.y)
-            dz = float(est.z - ref_loc.z)
-        elif _is_metric_crs(crs):
-            unit_scale = crs_linear_unit_to_meters(crs)
-            dx = float(est.x - ref_loc.x) * unit_scale
-            dy = float(est.y - ref_loc.y) * unit_scale
-            dz = float(est.z - ref_loc.z) * vert_scale
-        else:
-            dz = float(est.z - ref_loc.z) * vert_scale
-            dy = float(est.y - ref_loc.y) * 111320.0
-            dlon = ((float(est.x) - float(ref_loc.x) + 180.0) % 360.0) - 180.0
-            dx = dlon * 111320.0 * max(1e-3, math.cos(math.radians(float(ref_loc.y))))
-        if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+        enu = delta_to_local_enu_m(
+            crs,
+            (float(est.x), float(est.y), float(est.z)),
+            (float(ref_loc.x), float(ref_loc.y), float(ref_loc.z)),
+        )
+        if enu is None:
             return None
+        dx, dy, dz = enu
         return dx, dy, dz, math.hypot(dx, dy)
     except Exception:
         return None
@@ -982,7 +1182,11 @@ def compute_camera_gps_residual(chunk: Any, camera: Any) -> tuple[float, float] 
     return vec[2], vec[3]
 
 
-def _camera_altitude_with_frame(cam: Any, vert_unit_m: float = 1.0) -> tuple[float, str] | None:
+def _camera_altitude_with_frame(
+    cam: Any,
+    vert_unit_m: float = 1.0,
+    is_geocentric: bool = False,
+) -> tuple[float, str] | None:
     """Return ``(altitude_m, frame)`` where ``frame`` is ``'agl'`` (RelativeAltitude) or ``'msl'``."""
     photo = getattr(cam, "photo", None)
     meta = getattr(photo, "meta", None) if photo else None
@@ -993,6 +1197,11 @@ def _camera_altitude_with_frame(cam: Any, vert_unit_m: float = 1.0) -> tuple[flo
     loc = getattr(ref, "location", None) if ref is not None else None
     zv = _parse_float(getattr(loc, "z", None)) if loc is not None else None
     if zv is not None:
+        if is_geocentric:
+            xv = _parse_float(getattr(loc, "x", None))
+            yv = _parse_float(getattr(loc, "y", None))
+            if xv is not None and yv is not None:
+                return (math.sqrt(xv * xv + yv * yv + zv * zv) - 6371000.0, "msl")
         return (zv * vert_unit_m, "msl")
     return None
 
@@ -1133,12 +1342,20 @@ def _side_has_regime_discontinuity(
                 return f"sensor_mismatch({dom_a}!={dom_b},w={bridge_weight})"
 
     # 3. Altitude regime jump (compare strictly within matching AGL or MSL frame)
-    vert_unit_m = crs_vertical_unit_to_meters(getattr(chunk, "crs", None))
+    crs = getattr(chunk, "crs", None)
+    is_geocentric = crs is not None and classify_crs(crs) == "geocentric"
+    vert_unit_m = crs_vertical_unit_to_meters(crs)
     za_pairs = [
-        res for k in side_a if (res := _camera_altitude_with_frame(by_key[k], vert_unit_m=vert_unit_m)) is not None
+        res
+        for k in side_a
+        if (res := _camera_altitude_with_frame(by_key[k], vert_unit_m=vert_unit_m, is_geocentric=is_geocentric))
+        is not None
     ]
     zb_pairs = [
-        res for k in side_b if (res := _camera_altitude_with_frame(by_key[k], vert_unit_m=vert_unit_m)) is not None
+        res
+        for k in side_b
+        if (res := _camera_altitude_with_frame(by_key[k], vert_unit_m=vert_unit_m, is_geocentric=is_geocentric))
+        is not None
     ]
     za_agl = [v for v, fr in za_pairs if fr == "agl"]
     zb_agl = [v for v, fr in zb_pairs if fr == "agl"]
@@ -1153,7 +1370,7 @@ def _side_has_regime_discontinuity(
         if dz_alt >= altitude_diff_m:
             return f"alt_diff={dz_alt:.1f}m"
 
-    # 4. Signed GPS residual jump across the hinge (already drifted sub-block)
+    # 4. Signed GPS residual jump across the hinge (relaxed slope tolerance when bridge_weight >= 35)
     ra_vecs = [v for k in side_a if (v := _compute_camera_gps_residual_vec(chunk, by_key[k])) is not None]
     rb_vecs = [v for k in side_b if (v := _compute_camera_gps_residual_vec(chunk, by_key[k])) is not None]
     if len(ra_vecs) >= 3 and len(rb_vecs) >= 3:
@@ -1161,7 +1378,8 @@ def _side_has_regime_discontinuity(
         dy_diff = _median([v[1] for v in ra_vecs]) - _median([v[1] for v in rb_vecs])
         dz_diff = _median([v[2] for v in ra_vecs]) - _median([v[2] for v in rb_vecs])
         xy_jump = math.hypot(dx_diff, dy_diff)
-        if abs(dz_diff) >= gps_jump_m or xy_jump >= gps_jump_m:
+        eff_gps_jump_m = gps_jump_m * 2.0 if bridge_weight >= 35 else gps_jump_m
+        if abs(dz_diff) >= eff_gps_jump_m or xy_jump >= eff_gps_jump_m:
             return f"gps_jump(dXY={xy_jump:.2f}m,dZ={dz_diff:+.2f}m)"
 
     return None
@@ -1341,6 +1559,8 @@ def _cam_xy_meters(
     ref_y: float,
     metric_crs: bool = False,
     unit_to_m: float = 1.0,
+    crs: Any = None,
+    ref_z: float = 0.0,
 ) -> tuple[float, float] | None:
     """Convert a camera's reference into approximate local East/North meters."""
     ref = getattr(cam, "reference", None)
@@ -1349,64 +1569,90 @@ def _cam_xy_meters(
     loc = ref.location
     xv = _parse_float(getattr(loc, "x", None))
     yv = _parse_float(getattr(loc, "y", None))
+    zv = _parse_float(getattr(loc, "z", None))
     if xv is None or yv is None:
         return None
+    if crs is not None and classify_crs(crs) == "geocentric":
+        if zv is None or math.sqrt(xv * xv + yv * yv + zv * zv) < 1000.0:
+            return None
+        enu = delta_to_local_enu_m(crs, (xv, yv, zv), (ref_x, ref_y, ref_z))
+        return (enu[0], enu[1]) if enu is not None else None
     if metric_crs:
         return ((xv - ref_x) * unit_to_m, (yv - ref_y) * unit_to_m)
-    if abs(xv) < 1e-4 and abs(yv) < 1e-4:
+    if (abs(xv) < 1e-4 and abs(yv) < 1e-4) or abs(xv) > 180.0 or abs(yv) > 90.0:
         return None
     cos_lat = max(1e-3, math.cos(math.radians(ref_y)))
     dlon = ((xv - ref_x + 180.0) % 360.0) - 180.0
     return (dlon * 111320.0 * cos_lat, (yv - ref_y) * 111320.0)
 
 
-def _compute_main_xy_bounds(
+def _compute_block_bounds_enu(
     cams: list[Any],
     metric_crs: bool = False,
     unit_to_m: float = 1.0,
-) -> tuple[float, float, float, float, float, float] | None:
-    """Return ``(ref_x, ref_y, min_x, max_x, min_y, max_y)`` for valid referenced cameras."""
-    proj = _project_cams_xy_meters(cams, metric_crs=metric_crs, unit_to_m=unit_to_m)
+    crs: Any = None,
+) -> tuple[tuple[float, float, float], float, float, float, float] | None:
+    """Return ``((ref_x, ref_y, ref_z), min_x, max_x, min_y, max_y)`` in local ENU meters."""
+    proj = _project_cams_enu_m(cams, crs=crs, metric_crs=metric_crs, unit_to_m=unit_to_m)
     if proj is None:
         return None
-    ref_x, ref_y, pts = proj
+    ref_xyz, pts = proj
     xs = [mx for _cam, mx, _my in pts]
     ys = [my for _cam, _mx, my in pts]
     if len(pts) >= 20:
         return (
-            ref_x,
-            ref_y,
+            ref_xyz,
             _percentile(xs, 0.02),
             _percentile(xs, 0.98),
             _percentile(ys, 0.02),
             _percentile(ys, 0.98),
         )
-    return (ref_x, ref_y, min(xs), max(xs), min(ys), max(ys))
+    return (ref_xyz, min(xs), max(xs), min(ys), max(ys))
+
+
+def _compute_main_xy_bounds(
+    cams: list[Any],
+    metric_crs: bool = False,
+    unit_to_m: float = 1.0,
+    crs: Any = None,
+) -> tuple[float, float, float, float, float, float] | None:
+    """Return ``(ref_x, ref_y, min_x, max_x, min_y, max_y)`` for valid referenced cameras."""
+    res = _compute_block_bounds_enu(cams, metric_crs=metric_crs, unit_to_m=unit_to_m, crs=crs)
+    if res is None:
+        return None
+    ref_xyz, min_x, max_x, min_y, max_y = res
+    return (ref_xyz[0], ref_xyz[1], min_x, max_x, min_y, max_y)
 
 
 def _symmetric_bounds_overlap_ratio(
     cams_a: list[Any],
-    bounds_a: tuple[float, float, float, float, float, float] | None,
+    bounds_a: Any,
     cams_b: list[Any],
-    bounds_b: tuple[float, float, float, float, float, float] | None,
+    bounds_b: Any,
     metric_crs: bool,
     overlap_margin_m: float,
     unit_to_m: float = 1.0,
+    crs: Any = None,
 ) -> float:
     """Compute bidirectional spatial overlap ratio ``max(frac(B in A), frac(A in B))``."""
 
     def _frac_inside(
         cams: list[Any],
-        bounds: tuple[float, float, float, float, float, float] | None,
+        bounds: Any,
         fallback: float,
     ) -> float:
         if bounds is None:
             return fallback
-        ref_x, ref_y, min_x, max_x, min_y, max_y = bounds
+        if len(bounds) == 5 and isinstance(bounds[0], tuple):
+            ref_xyz, min_x, max_x, min_y, max_y = bounds
+            ref_x, ref_y, ref_z = ref_xyz
+        else:
+            ref_x, ref_y, min_x, max_x, min_y, max_y = bounds
+            ref_z = 0.0
         checked = 0
         inside = 0
         for cam in cams:
-            xy = _cam_xy_meters(cam, ref_x, ref_y, metric_crs=metric_crs, unit_to_m=unit_to_m)
+            xy = _cam_xy_meters(cam, ref_x, ref_y, metric_crs=metric_crs, unit_to_m=unit_to_m, crs=crs, ref_z=ref_z)
             if xy is None:
                 continue
             checked += 1
@@ -1419,6 +1665,186 @@ def _symmetric_bounds_overlap_ratio(
     frac_b_in_a = _frac_inside(cams_b, bounds_a, 1.0)
     frac_a_in_b = _frac_inside(cams_a, bounds_b, 0.0)
     return max(frac_b_in_a, frac_a_in_b)
+
+
+def _recover_sim3_residuals_ransac(
+    chunk: Any,
+    main_keys: list[int],
+    by_key: dict[int, Any],
+) -> dict[int, tuple[float, float, float, float]] | None:
+    """Recover true ENU residuals when runaway cameras poison Metashape's L2 chunk.transform."""
+    crs = getattr(chunk, "crs", None)
+    if crs is None or classify_crs(crs) in ("local",):
+        return None
+    is_geocentric = classify_crs(crs) == "geocentric"
+    is_projected = classify_crs(crs) == "projected"
+    paired: list[tuple[int, tuple[float, float, float], tuple[float, float, float]]] = []
+    for k in main_keys:
+        cam = by_key.get(k)
+        if cam is None or getattr(cam, "transform", None) is None or not getattr(cam, "enabled", True):
+            continue
+        ctr = getattr(cam, "center", None)
+        ref = getattr(cam, "reference", None)
+        loc = getattr(ref, "location", None) if (ref is not None and getattr(ref, "enabled", True)) else None
+        if ctr is None or loc is None:
+            continue
+        cx = _parse_float(getattr(ctr, "x", None))
+        cy = _parse_float(getattr(ctr, "y", None))
+        cz = _parse_float(getattr(ctr, "z", None))
+        lx = _parse_float(getattr(loc, "x", None))
+        ly = _parse_float(getattr(loc, "y", None))
+        lz = _parse_float(getattr(loc, "z", None))
+        if cx is None or cy is None or cz is None or lx is None or ly is None or lz is None:
+            continue
+        if is_geocentric and math.sqrt(lx * lx + ly * ly + lz * lz) < 1000.0:
+            continue
+        if (not is_projected) and (not is_geocentric) and abs(lx) < 1e-4 and abs(ly) < 1e-4:
+            continue
+        paired.append((k, (cx, cy, cz), (lx, ly, lz)))
+
+    if len(paired) < 10:
+        return None
+    _finfo, ref_enu = project_pts_to_local_enu_m(crs, [p[2] for p in paired])
+    raw_centers = [p[1] for p in paired]
+    med_raw = (
+        _median([p[0] for p in raw_centers]),
+        _median([p[1] for p in raw_centers]),
+        _median([p[2] for p in raw_centers]),
+    )
+    r_devs = [
+        math.sqrt((p[0] - med_raw[0]) ** 2 + (p[1] - med_raw[1]) ** 2 + (p[2] - med_raw[2]) ** 2) for p in raw_centers
+    ]
+    r_lim = max(10.0 * _median(r_devs), 1e-6)
+    core_idx = [idx for idx, dv in enumerate(r_devs) if dv <= r_lim]
+    if len(core_idx) < 6:
+        return None
+    core_enu = [ref_enu[idx] for idx in core_idx]
+    m_e = sum(p[0] for p in core_enu) / len(core_enu)
+    m_n = sum(p[1] for p in core_enu) / len(core_enu)
+    if sum((p[0] - m_e) ** 2 + (p[1] - m_n) ** 2 for p in core_enu) / len(core_enu) <= 1.0:
+        return None
+
+    def _is_noncollinear_pts(pts4: list[tuple[float, float, float]]) -> bool:
+        max_e2 = 0.0
+        for a in range(4):
+            pa = pts4[a]
+            for b in range(a + 1, 4):
+                pb = pts4[b]
+                e2 = (pb[0] - pa[0]) ** 2 + (pb[1] - pa[1]) ** 2 + (pb[2] - pa[2]) ** 2
+                if e2 > max_e2:
+                    max_e2 = e2
+        if max_e2 <= 1e-12:
+            return False
+        max_c2 = 0.0
+        for a, b, c in ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)):
+            pa, pb, pc = pts4[a], pts4[b], pts4[c]
+            ux, uy, uz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            vx, vy, vz = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
+            cx = uy * vz - uz * vy
+            cy = uz * vx - ux * vz
+            cz = ux * vy - uy * vx
+            c2 = cx * cx + cy * cy + cz * cz
+            if c2 > max_c2:
+                max_c2 = c2
+        return max_c2 > 1e-8 * (max_e2 * max_e2)
+
+    cand_tuples: list[tuple[int, int, int, int]] = []
+    seen_tups: set[tuple[int, int, int, int]] = set()
+
+    def _try_add_tuple(tup: tuple[int, int, int, int]) -> None:
+        if len(set(tup)) != 4:
+            return
+        skey = (min(tup), *sorted(tup)[1:])
+        if skey in seen_tups:
+            return
+        if _is_noncollinear_pts([raw_centers[i] for i in tup]) and _is_noncollinear_pts([ref_enu[i] for i in tup]):
+            seen_tups.add(skey)
+            cand_tuples.append(tup)
+
+    ref_diag_p = sorted(core_idx, key=lambda idx: (ref_enu[idx][0] + ref_enu[idx][1], ref_enu[idx][0]))
+    ref_diag_m = sorted(core_idx, key=lambda idx: (ref_enu[idx][0] - ref_enu[idx][1], ref_enu[idx][0]))
+    raw_diag_p = sorted(core_idx, key=lambda idx: (raw_centers[idx][0] + raw_centers[idx][1], raw_centers[idx][0]))
+    raw_diag_m = sorted(core_idx, key=lambda idx: (raw_centers[idx][0] - raw_centers[idx][1], raw_centers[idx][0]))
+    ref_x = sorted(core_idx, key=lambda idx: (ref_enu[idx][0], ref_enu[idx][1]))
+    ref_y = sorted(core_idx, key=lambda idx: (ref_enu[idx][1], ref_enu[idx][0]))
+    for ext_seq in (
+        (ref_diag_p[0], ref_diag_p[-1], ref_diag_m[0], ref_diag_m[-1]),
+        (raw_diag_p[0], raw_diag_p[-1], raw_diag_m[0], raw_diag_m[-1]),
+        (ref_x[0], ref_x[-1], ref_y[0], ref_y[-1]),
+    ):
+        _try_add_tuple(ext_seq)
+
+    rng = random.Random(1337)
+    for _ in range(256):
+        if len(cand_tuples) >= 36:
+            break
+        s4 = rng.sample(core_idx, 4)
+        _try_add_tuple((s4[0], s4[1], s4[2], s4[3]))
+
+    def _apply_t(t_mat: list[list[float]], pt: tuple[float, float, float]) -> tuple[float, float, float]:
+        return (
+            t_mat[0][0] * pt[0] + t_mat[0][1] * pt[1] + t_mat[0][2] * pt[2] + t_mat[0][3],
+            t_mat[1][0] * pt[0] + t_mat[1][1] * pt[1] + t_mat[1][2] * pt[2] + t_mat[1][3],
+            t_mat[2][0] * pt[0] + t_mat[2][1] * pt[1] + t_mat[2][2] * pt[2] + t_mat[2][3],
+        )
+
+    t2 = 10.0 * 10.0
+    best_loss = float("inf")
+    best_inliers: list[int] = []
+    for i0, i1, i2, i3 in cand_tuples[:36]:
+        try:
+            t_cand, s_cand, _ = fit_sim3_umeyama_3d(
+                [raw_centers[i0], raw_centers[i1], raw_centers[i2], raw_centers[i3]],
+                [ref_enu[i0], ref_enu[i1], ref_enu[i2], ref_enu[i3]],
+                with_scale=True,
+            )
+        except ValueError:
+            continue
+        if not (math.isfinite(s_cand) and s_cand > 1e-6):
+            continue
+        inls: list[int] = []
+        msac_loss = 0.0
+        for idx, (rc_pt, re_pt) in enumerate(zip(raw_centers, ref_enu)):
+            pe = _apply_t(t_cand, rc_pt)
+            dx, dy, dz = pe[0] - re_pt[0], pe[1] - re_pt[1], pe[2] - re_pt[2]
+            e2 = dx * dx + dy * dy + dz * dz
+            if e2 <= t2:
+                inls.append(idx)
+                msac_loss += e2
+            else:
+                msac_loss += t2
+        if msac_loss < best_loss:
+            best_loss = msac_loss
+            best_inliers = inls
+
+    min_consensus = max(6, int(0.60 * len(paired)))
+    if len(best_inliers) < min_consensus:
+        return None
+    try:
+        t_refit, s_refit, _ = fit_sim3_umeyama_3d(
+            [raw_centers[i] for i in best_inliers],
+            [ref_enu[i] for i in best_inliers],
+            with_scale=True,
+        )
+    except ValueError:
+        return None
+    if not (math.isfinite(s_refit) and s_refit > 1e-6):
+        return None
+
+    out_res: dict[int, tuple[float, float, float, float]] = {}
+    final_inl_errs: list[float] = []
+    for (k, rc_pt, _), re_pt in zip(paired, ref_enu):
+        pe = _apply_t(t_refit, rc_pt)
+        dx, dy, dz = pe[0] - re_pt[0], pe[1] - re_pt[1], pe[2] - re_pt[2]
+        dxy = math.hypot(dx, dy)
+        out_res[k] = (dx, dy, dz, dxy)
+        e3 = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if e3 <= 15.0:
+            final_inl_errs.append(e3)
+
+    if len(final_inl_errs) < min_consensus or _median(final_inl_errs) > 5.0:
+        return None
+    return out_res
 
 
 def classify_and_quarantine_islands(
@@ -1466,10 +1892,11 @@ def classify_and_quarantine_islands(
     metric_crs = _is_metric_crs(crs)
     unit_scale = crs_linear_unit_to_meters(crs) if metric_crs else 1.0
 
-    # Compute chunk-wide shared grid step so unreferenced / LOCAL_CS islands are scored on a uniform scale
+    # Compute chunk-wide shared grid step so unreferenced / LOCAL_CS / compact sites score fairly
     shared_local_step: float | None = None
     all_cxs: list[float] = []
     all_cys: list[float] = []
+    all_czs: list[float] = []
     for comp in islands:
         for k in comp:
             cam = by_key.get(k)
@@ -1480,17 +1907,41 @@ def classify_and_quarantine_islands(
                 continue
             cx = _parse_float(getattr(ctr, "x", None))
             cy = _parse_float(getattr(ctr, "y", None))
+            cz = _parse_float(getattr(ctr, "z", None))
             if cx is not None and cy is not None:
                 all_cxs.append(cx)
                 all_cys.append(cy)
+                if cz is not None:
+                    all_czs.append(cz)
     if len(all_cxs) >= 2:
         s_max_all = max(
             _percentile(all_cxs, 0.95) - _percentile(all_cxs, 0.05),
             _percentile(all_cys, 0.95) - _percentile(all_cys, 0.05),
+            (_percentile(all_czs, 0.95) - _percentile(all_czs, 0.05)) if len(all_czs) >= 2 else 0.0,
         )
         if s_max_all > 1e-3:
             shared_local_step = max(s_max_all / 10.0, 1e-3)
 
+    # Adaptive metric cell step for compact close-range (<100m) surveys while keeping 25m for standard/wide sites
+    eff_cell_m = 25.0
+    all_site_cams = [by_key[k] for comp in islands for k in comp if k in by_key]
+    site_proj = _project_cams_enu_m(all_site_cams, crs=crs, metric_crs=metric_crs, unit_to_m=unit_scale)
+    if site_proj is not None:
+        _srxyz, site_pts = site_proj
+        inlier_site = [(mx, my) for _c, mx, my in site_pts]
+        site_mask = _inlier_spatial_mask(inlier_site, max_jump_m=5000.0, keep_secondary_components=False)
+        site_in = [pt for pt, ok in zip(inlier_site, site_mask) if ok]
+        if len(site_in) >= 2:
+            sxs = [p[0] for p in site_in]
+            sys = [p[1] for p in site_in]
+            site_span_m = math.hypot(
+                _percentile(sxs, 0.98) - _percentile(sxs, 0.02),
+                _percentile(sys, 0.98) - _percentile(sys, 0.02),
+            )
+            if 0.0 < site_span_m < 100.0:
+                eff_cell_m = max(4.0, min(25.0, site_span_m / 6.0))
+
+    multi_island = len(islands) > 1
     rigidity = [
         _evaluate_island_rigidity(
             chunk,
@@ -1499,6 +1950,7 @@ def classify_and_quarantine_islands(
             max_internal_dz_spread_m=max_internal_dz_spread_m,
             max_internal_dxy_spread_m=max_internal_dxy_spread_m,
             strong_adj=strong_adj,
+            multi_island=multi_island,
         )
         for comp in islands
     ]
@@ -1506,8 +1958,10 @@ def classify_and_quarantine_islands(
         compute_block_backbone_score(
             [by_key[k] for k in comp if k in by_key],
             metric_crs=metric_crs,
+            cell_m=eff_cell_m,
             unit_to_m=unit_scale,
             shared_local_step=shared_local_step,
+            crs=crs,
         )
         for comp in islands
     ]
@@ -1522,10 +1976,23 @@ def classify_and_quarantine_islands(
         if eligible_backbone
         else 0
     )
+    if eligible_backbone and backbone_scores[main_idx][0] > 0.0:
+        for i, comp in enumerate(islands):
+            if i == main_idx or len(comp) < min_bridge_cams or len(comp) <= len(islands[main_idx]):
+                continue
+            rig_i = rigidity[i]
+            if (
+                not rig_i["is_catastrophic"]
+                and rig_i["int_dz_spread"] <= max_internal_dz_spread_m
+                and rig_i["sim3_p95_dz"] <= max_internal_dz_spread_m
+                and rig_i["sim3_p95_dxy"] <= 2.0 * max_internal_dxy_spread_m
+                and backbone_scores[i][0] >= 5.0 * backbone_scores[main_idx][0]
+            ):
+                main_idx = i
 
     main_keys = list(islands[main_idx])
     main_cams = [by_key[k] for k in main_keys if k in by_key]
-    main_bounds = _compute_main_xy_bounds(main_cams, metric_crs=metric_crs, unit_to_m=unit_scale)
+    main_bounds = _compute_block_bounds_enu(main_cams, metric_crs=metric_crs, unit_to_m=unit_scale, crs=crs)
 
     print(
         f"  [Tie-Graph Audit] Detected {len(islands)} tie-point island(s) (edge>={edge_min}): "
@@ -1543,11 +2010,9 @@ def classify_and_quarantine_islands(
         )
 
     bridge_candidates: list[list[int]] = []
-    bridge_meta: list[tuple[list[Any], tuple[float, float, float, float, float, float] | None]] = []
+    bridge_meta: list[tuple[list[Any], Any]] = []
     kept_distant: list[list[int]] = []
-    deferred_quarantine: list[
-        tuple[int, list[int], list[Any], tuple[float, float, float, float, float, float] | None, float]
-    ] = []
+    deferred_quarantine: list[tuple[int, list[int], list[Any], Any, float]] = []
     quarantined: set[int] = set()
 
     for idx, comp in enumerate(islands, 1):
@@ -1556,14 +2021,13 @@ def classify_and_quarantine_islands(
         rig = rigidity[idx - 1]
         int_dz_spread = rig["int_dz_spread"]
         int_dxy_spread = rig["int_dxy_spread"]
-        p95_dz = rig["p95_dz"]
-        p95_xy = rig["p95_xy"]
-        max_dz = rig["max_dz"]
-        max_xy = rig["max_xy"]
+        sim3_p95_dz = rig["sim3_p95_dz"]
+        sim3_p95_dxy = rig["sim3_p95_dxy"]
         is_rigid = rig["is_rigid"]
+        is_catastrophic = rig["is_catastrophic"]
 
         comp_cams = [by_key[k] for k in comp if k in by_key]
-        comp_bounds = _compute_main_xy_bounds(comp_cams, metric_crs=metric_crs, unit_to_m=unit_scale)
+        comp_bounds = _compute_block_bounds_enu(comp_cams, metric_crs=metric_crs, unit_to_m=unit_scale, crs=crs)
         overlap_ratio = _symmetric_bounds_overlap_ratio(
             main_cams,
             main_bounds,
@@ -1572,9 +2036,10 @@ def classify_and_quarantine_islands(
             metric_crs=metric_crs,
             overlap_margin_m=overlap_margin_m,
             unit_to_m=unit_scale,
+            crs=crs,
         )
 
-        if len(comp) >= min_bridge_cams and is_rigid and overlap_ratio >= 0.30:
+        if len(comp) >= min_bridge_cams and is_rigid and not is_catastrophic and overlap_ratio >= 0.30:
             bridge_candidates.append(comp)
             bridge_meta.append((comp_cams, comp_bounds))
             print(
@@ -1585,75 +2050,104 @@ def classify_and_quarantine_islands(
         elif (
             len(comp) >= min_distant_block_cams
             and is_rigid
+            and not is_catastrophic
             and overlap_ratio < 0.30
-            and p95_dz <= 5.0
-            and p95_xy <= 7.0
+            and sim3_p95_dz <= 5.0
+            and sim3_p95_dxy <= 7.0
+            and abs(rig["med_dz"]) <= 15.0
+            and math.hypot(rig["med_dx"], rig["med_dy"]) <= 15.0
         ):
             kept_distant.append(comp)
             print(
-                f"    Island #{idx} ({len(comp)} cams | p95|dZ|={p95_dz:.1f}m, p95_dXY={p95_xy:.1f}m, "
+                f"    Island #{idx} ({len(comp)} cams | sim3 p95 dZ={sim3_p95_dz:.1f}m, dXY={sim3_p95_dxy:.1f}m, "
                 f"overlap={overlap_ratio * 100:.0f}%): coherent non-overlapping compound — kept.",
                 flush=True,
             )
         else:
             deferred_quarantine.append((idx, comp, comp_cams, comp_bounds, overlap_ratio))
 
-    # 1-hop transitive overlap promotion: a rigid secondary block overlapping an accepted bridge candidate
-    for idx, comp, comp_cams, comp_bounds, overlap_ratio in deferred_quarantine:
-        rig = rigidity[idx - 1]
-        promoted_transitive = False
-        if bridge_meta and len(comp) >= min_bridge_cams and rig["is_rigid"]:
-            for br_cams, br_bounds in bridge_meta:
-                br_ov = _symmetric_bounds_overlap_ratio(
-                    br_cams,
-                    br_bounds,
-                    comp_cams,
-                    comp_bounds,
-                    metric_crs=metric_crs,
-                    overlap_margin_m=overlap_margin_m,
-                    unit_to_m=unit_scale,
-                )
-                if br_ov >= 0.30:
-                    promoted_transitive = True
-                    bridge_candidates.append(comp)
-                    print(
-                        f"    Island #{idx} ({len(comp)} cams | transitive overlap={br_ov * 100:.0f}%): "
-                        "queued for Stage-4 Open3D ICP Bridge.",
-                        flush=True,
+    # BFS fixed-point transitive overlap promotion (order-independent across arbitrary island chains)
+    changed = True
+    while changed and deferred_quarantine:
+        changed = False
+        still_deferred: list[tuple[int, list[int], list[Any], Any, float]] = []
+        for idx, comp, comp_cams, comp_bounds, overlap_ratio in deferred_quarantine:
+            rig = rigidity[idx - 1]
+            promoted_transitive = False
+            if bridge_meta and len(comp) >= min_bridge_cams and rig["is_rigid"] and not rig["is_catastrophic"]:
+                for br_cams, br_bounds in bridge_meta:
+                    br_ov = _symmetric_bounds_overlap_ratio(
+                        br_cams,
+                        br_bounds,
+                        comp_cams,
+                        comp_bounds,
+                        metric_crs=metric_crs,
+                        overlap_margin_m=overlap_margin_m,
+                        unit_to_m=unit_scale,
+                        crs=crs,
                     )
-                    break
-        if not promoted_transitive:
-            quarantined.update(comp)
-            print(
-                f"    Island #{idx} ({len(comp)} cams | spread dZ={rig['int_dz_spread']:.1f}m, "
-                f"max|dZ|={rig['max_dz']:.1f}m, max_dXY={rig['max_xy']:.1f}m, "
-                f"overlap={overlap_ratio * 100:.0f}%): QUARANTINED.",
-                flush=True,
-            )
+                    if br_ov >= 0.30:
+                        promoted_transitive = True
+                        bridge_candidates.append(comp)
+                        bridge_meta.append((comp_cams, comp_bounds))
+                        changed = True
+                        print(
+                            f"    Island #{idx} ({len(comp)} cams | transitive overlap={br_ov * 100:.0f}%): "
+                            "queued for Stage-4 Open3D ICP Bridge.",
+                            flush=True,
+                        )
+                        break
+            if not promoted_transitive:
+                still_deferred.append((idx, comp, comp_cams, comp_bounds, overlap_ratio))
+        deferred_quarantine = still_deferred
+
+    for idx, comp, _comp_cams, _comp_bounds, overlap_ratio in deferred_quarantine:
+        rig = rigidity[idx - 1]
+        quarantined.update(comp)
+        print(
+            f"    Island #{idx} ({len(comp)} cams | spread dZ={rig['int_dz_spread']:.1f}m, "
+            f"max|dZ|={rig['max_dz']:.1f}m, max_dXY={rig['max_xy']:.1f}m, "
+            f"overlap={overlap_ratio * 100:.0f}%): QUARANTINED.",
+            flush=True,
+        )
 
     # Check for genuine isolated GPS-spike cameras inside main_island (only if main_island has healthy GPS).
-    # Require either a catastrophic teleport (>25m Z / >30m XY) OR an abrupt jump relative to strongly
-    # connected visual neighbors so smooth multi-battery barometer/GPS drift (e.g. 7-11m across a 600m site)
-    # never causes false quarantines on well-aligned flight lines.
     main_res: dict[int, tuple[float, float, float, float]] = {}
     for k in main_keys:
         vec = _compute_camera_gps_residual_vec(chunk, by_key[k])
         if vec is not None:
             main_res[k] = vec
 
+    has_tie_points = bool(getattr(getattr(chunk, "tie_points", None), "points", None))
     spike_keys: list[int] = []
     gps_only_disabled: set[int] = set()
+    ransac_recovered = False
     if len(main_res) >= 5:
+        main_med_dx = _median([v[0] for v in main_res.values()])
+        main_med_dy = _median([v[1] for v in main_res.values()])
         main_med_dz = _median([v[2] for v in main_res.values()])
-        main_med_dxy = _median([v[3] for v in main_res.values()])
+        main_med_dxy = math.hypot(main_med_dx, main_med_dy)
+        if len(main_res) >= 10 and (abs(main_med_dz) > 3.5 or main_med_dxy > 5.0):
+            robust_res = _recover_sim3_residuals_ransac(chunk, main_keys, by_key)
+            if robust_res:
+                main_res = robust_res
+                inl_vecs = [
+                    v for v in main_res.values() if math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) <= 15.0
+                ] or list(main_res.values())
+                main_med_dx = _median([v[0] for v in inl_vecs])
+                main_med_dy = _median([v[1] for v in inl_vecs])
+                main_med_dz = _median([v[2] for v in inl_vecs])
+                main_med_dxy = math.hypot(main_med_dx, main_med_dy)
+                ransac_recovered = True
         if abs(main_med_dz) <= 3.5 and main_med_dxy <= 5.0:
             for k, (dx, dy, dz, dxy) in main_res.items():
-                exceeds_global = abs(dz - main_med_dz) > max_spike_dz_m or dxy > max_spike_dxy_m
+                centered_dxy = math.hypot(dx - main_med_dx, dy - main_med_dy)
+                exceeds_global = abs(dz - main_med_dz) > max_spike_dz_m or centered_dxy > max_spike_dxy_m
                 if not exceeds_global:
                     continue
-                is_catastrophic = abs(dz - main_med_dz) > max_catastrophic_dz_m or dxy > max_catastrophic_dxy_m
+                is_catastrophic = abs(dz - main_med_dz) > max_catastrophic_dz_m or centered_dxy > max_catastrophic_dxy_m
                 nbr_vecs = [main_res[nb] for nb in strong_adj.get(k, ()) if nb in main_res]
-                if nbr_vecs:
+                if nbr_vecs and not (ransac_recovered and max(abs(dz - main_med_dz), centered_dxy) > 100.0):
                     nbr_med_dx = _median([v[0] for v in nbr_vecs])
                     nbr_med_dy = _median([v[1] for v in nbr_vecs])
                     nbr_med_dz = _median([v[2] for v in nbr_vecs])
@@ -1661,7 +2155,11 @@ def classify_and_quarantine_islands(
                     if not is_catastrophic:
                         if abs(dz - nbr_med_dz) <= max_neighbor_dz_jump_m and nbr_xy_jump <= max_neighbor_dxy_jump_m:
                             continue
-                    elif abs(dz - nbr_med_dz) <= 3.0 and nbr_xy_jump <= 5.0:
+                    elif (
+                        abs(dz - nbr_med_dz) <= 3.0
+                        and nbr_xy_jump <= 5.0
+                        and (not has_tie_points or len(strong_adj.get(k, ())) >= 8)
+                    ):
                         gps_only_disabled.add(k)
                         continue
                 quarantined.add(k)
@@ -1689,6 +2187,12 @@ def classify_and_quarantine_islands(
 
     clean_main = [k for k in main_keys if k not in quarantined]
 
+    if ransac_recovered and (spike_keys or gps_only_disabled or quarantined) and hasattr(chunk, "updateTransform"):
+        try:
+            chunk.updateTransform()
+        except Exception as exc:
+            print(f"  [Tie-Graph Audit] Post-RANSAC updateTransform note: {exc}", flush=True)
+
     # Only re-optimize here if no bridge candidates remain (when bridging, Stage 4 optimizes ch_main cleanly)
     if (quarantined or gps_only_disabled) and reoptimize and not bridge_candidates:
         try:
@@ -1711,7 +2215,11 @@ def classify_and_quarantine_islands(
     }
 
 
-def _camera_physical_band(cam: Any, vert_unit_m: float = 1.0) -> tuple[Any, int, int, str]:
+def _camera_physical_band(
+    cam: Any,
+    vert_unit_m: float = 1.0,
+    is_geocentric: bool = False,
+) -> tuple[Any, int, int, str]:
     """Return folder- and timestamp-agnostic physical flight signature ``(sensor_id, alt_15m, z0_2m, alt_frame)``.
 
     Separating ``alt_frame`` (``'agl'`` vs ``'msl'``) ensures DJI RelativeAltitude flights and
@@ -1729,7 +2237,14 @@ def _camera_physical_band(cam: Any, vert_unit_m: float = 1.0) -> tuple[Any, int,
         ref = getattr(cam, "reference", None)
         loc = getattr(ref, "location", None) if ref is not None else None
         zv = _parse_float(getattr(loc, "z", None)) if loc is not None else None
-        alt_m = zv * vert_unit_m if zv is not None else None
+        if zv is not None and is_geocentric:
+            xv = _parse_float(getattr(loc, "x", None))
+            yv = _parse_float(getattr(loc, "y", None))
+            alt_m = (
+                (math.sqrt(xv * xv + yv * yv + zv * zv) - 6371000.0) if (xv is not None and yv is not None) else None
+            )
+        else:
+            alt_m = zv * vert_unit_m if zv is not None else None
         alt_band = int(round(alt_m / 15.0)) if alt_m is not None else 0
         alt_frame = "msl" if alt_m is not None else "none"
     z0_band = int(round((aa - ra) / 2.0)) if (aa is not None and ra is not None) else 0
@@ -1744,8 +2259,8 @@ def find_unaligned_overlapping_groups(
     overlap_margin_m: float = 35.0,
     cluster_radius_m: float = 80.0,
     max_folder_aligned_ratio: float = 0.35,
-    min_motion_xy_m: float = 3.0,
-    min_motion_z_m: float = 2.0,
+    min_motion_xy_m: float = 1.5,
+    min_motion_z_m: float = 1.0,
 ) -> list[list[int]]:
     """Group enabled unaligned cameras from unaligned flights overlapping the main island for Stage-4 ICP.
 
@@ -1757,28 +2272,30 @@ def find_unaligned_overlapping_groups(
     excl = excluded_keys or set()
 
     crs = getattr(chunk, "crs", None)
+    is_geocentric = crs is not None and classify_crs(crs) == "geocentric"
     metric_crs = _is_metric_crs(crs)
     unit_scale = crs_linear_unit_to_meters(crs) if metric_crs else 1.0
     vert_unit_m = crs_vertical_unit_to_meters(crs)
     main_cams = [by_key[k] for k in main_keys if k in by_key]
-    main_bounds = _compute_main_xy_bounds(main_cams, metric_crs=metric_crs, unit_to_m=unit_scale)
+    main_bounds = _compute_block_bounds_enu(main_cams, metric_crs=metric_crs, unit_to_m=unit_scale, crs=crs)
     if main_bounds is None:
         return []
-    ref_lon, ref_lat, min_x, max_x, min_y, max_y = main_bounds
+    ref_xyz, min_x, max_x, min_y, max_y = main_bounds
+    ref_lon, ref_lat, ref_z = ref_xyz
 
     band_total: dict[tuple[Any, int, int, str], int] = defaultdict(int)
     band_in_main: dict[tuple[Any, int, int, str], int] = defaultdict(int)
     for cam in cameras:
         if not getattr(cam, "enabled", True):
             continue
-        band = _camera_physical_band(cam, vert_unit_m=vert_unit_m)
+        band = _camera_physical_band(cam, vert_unit_m=vert_unit_m, is_geocentric=is_geocentric)
         band_total[band] += 1
         if cam.key in main_keys:
             band_in_main[band] += 1
 
     main_pts_xy: list[tuple[float, float]] = []
     for cam in main_cams:
-        xy_m = _cam_xy_meters(cam, ref_lon, ref_lat, metric_crs=metric_crs, unit_to_m=unit_scale)
+        xy_m = _cam_xy_meters(cam, ref_lon, ref_lat, metric_crs=metric_crs, unit_to_m=unit_scale, crs=crs, ref_z=ref_z)
         if xy_m is not None:
             main_pts_xy.append(xy_m)
 
@@ -1788,21 +2305,35 @@ def find_unaligned_overlapping_groups(
             continue
         if not getattr(cam, "enabled", True) or getattr(cam, "transform", None) is not None:
             continue
-        band = _camera_physical_band(cam, vert_unit_m=vert_unit_m)
+        band = _camera_physical_band(cam, vert_unit_m=vert_unit_m, is_geocentric=is_geocentric)
         b_tot = band_total.get(band, 0)
         b_al = band_in_main.get(band, 0)
         b_unal = b_tot - b_al
         if b_tot > 0 and (b_al / b_tot) >= max_folder_aligned_ratio and b_unal < max(min_cams, 20):
             continue
-        xy = _cam_xy_meters(cam, ref_lon, ref_lat, metric_crs=metric_crs, unit_to_m=unit_scale)
+        xy = _cam_xy_meters(cam, ref_lon, ref_lat, metric_crs=metric_crs, unit_to_m=unit_scale, crs=crs, ref_z=ref_z)
         if xy is None:
             continue
         ref = getattr(cam, "reference", None)
         loc = getattr(ref, "location", None) if ref is not None else None
+        raw_x = _parse_float(getattr(loc, "x", None)) if loc is not None else None
+        raw_y = _parse_float(getattr(loc, "y", None)) if loc is not None else None
         raw_z = _parse_float(getattr(loc, "z", None)) if loc is not None else None
-        msl_z = raw_z * vert_unit_m if raw_z is not None else None
+        if raw_z is not None:
+            if is_geocentric and raw_x is not None and raw_y is not None:
+                msl_z = math.sqrt(raw_x * raw_x + raw_y * raw_y + raw_z * raw_z) - 6371000.0
+            else:
+                msl_z = raw_z * vert_unit_m
+        else:
+            msl_z = None
         raw_unaligned.append(
-            (cam.key, xy[0], xy[1], _camera_altitude_with_frame(cam, vert_unit_m=vert_unit_m), msl_z)
+            (
+                cam.key,
+                xy[0],
+                xy[1],
+                _camera_altitude_with_frame(cam, vert_unit_m=vert_unit_m, is_geocentric=is_geocentric),
+                msl_z,
+            )
         )
 
     if len(raw_unaligned) < min_cams:
@@ -1818,7 +2349,8 @@ def find_unaligned_overlapping_groups(
 
     eff_cluster_radius_m = float(cluster_radius_m)
     if abs(eff_cluster_radius_m - 80.0) <= 1e-6 and len(unaligned_xy) >= min_cams:
-        sample_xy = [(item[1], item[2]) for item in unaligned_xy[:400]]
+        stride = max(1, len(unaligned_xy) // 400)
+        sample_xy = [(item[1], item[2]) for item in unaligned_xy[::stride]][:400]
         nn_dists: list[float] = []
         for idx_s, (sx, sy) in enumerate(sample_xy):
             best_d2 = float("inf")
@@ -1924,7 +2456,7 @@ def find_unaligned_overlapping_groups(
     groups.sort(
         key=lambda grp: (
             compute_block_backbone_score(
-                [by_key[k] for k in grp if k in by_key], metric_crs=metric_crs, unit_to_m=unit_scale
+                [by_key[k] for k in grp if k in by_key], metric_crs=metric_crs, unit_to_m=unit_scale, crs=crs
             )[0],
             len(grp),
         ),

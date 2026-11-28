@@ -32,11 +32,14 @@ from typing import Any
 from autometashape.core.alignment_hygiene import (
     _build_tie_point_graph_and_islands,
     _camera_altitude_with_frame,
-    _compute_main_xy_bounds,
+    _compute_block_bounds_enu,
     _evaluate_island_rigidity,
     _is_metric_crs,
     _median,
+    _parse_float,
+    _read_z0_applied_map,
     _symmetric_bounds_overlap_ratio,
+    _write_z0_applied_map,
     build_tie_point_islands,
     compute_block_backbone_score,
     normalize_flight_takeoff_z0,
@@ -51,6 +54,13 @@ from autometashape.core.crs_utils import (
     is_local_or_engineering_crs,
     transform_wgs84_location_to_crs,
 )
+from autometashape.core.sim3_math import fit_sim3_umeyama_3d
+from autometashape.core.sim3_math import jacobi_eig_sym3 as _jacobi_eig_sym3  # noqa: F401
+from autometashape.core.sim3_math import mat3_det as _mat3_det  # noqa: F401
+from autometashape.core.sim3_math import mat3_mul as _mat3_mul  # noqa: F401
+from autometashape.core.sim3_math import mat3_t as _mat3_t  # noqa: F401
+from autometashape.core.sim3_math import mat3_vec as _mat3_vec  # noqa: F401
+from autometashape.core.sim3_math import svd3 as _svd3  # noqa: F401
 from autometashape.core.telemetry import classify_sensor_shutter, parse_xmp_telemetry
 
 try:
@@ -61,216 +71,6 @@ except ImportError:
 _ICP_WORKER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icp_worker.py")
 _DEFAULT_RUNTIME_DIRNAME = "bridge_runtime"
 _DEFAULT_RUNTIME_SUBPATH = os.path.join(".cluster", "bridge_runtime")
-
-
-# ---------------------------------------------------------------------------
-# Pure-Python 3x3 SVD & Exact Sim(3) Umeyama (Zero NumPy Dependency)
-# ---------------------------------------------------------------------------
-
-
-def _mat3_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
-    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
-
-
-def _mat3_t(a: list[list[float]]) -> list[list[float]]:
-    return [[a[j][i] for j in range(3)] for i in range(3)]
-
-
-def _mat3_vec(a: list[list[float]], v: list[float]) -> list[float]:
-    return [a[i][0] * v[0] + a[i][1] * v[1] + a[i][2] * v[2] for i in range(3)]
-
-
-def _mat3_det(a: list[list[float]]) -> float:
-    return (
-        a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
-        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
-    )
-
-
-def _jacobi_eig_sym3(sym: list[list[float]], max_iter: int = 50) -> tuple[list[float], list[list[float]]]:
-    """Compute eigenvalues and column eigenvectors of a real 3x3 symmetric matrix."""
-    a = [row[:] for row in sym]
-    v = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
-
-    for _ in range(max_iter):
-        # Find largest off-diagonal entry
-        p, q = 0, 1
-        max_off = abs(a[0][1])
-        for i, j in ((0, 2), (1, 2)):
-            if abs(a[i][j]) > max_off:
-                max_off = abs(a[i][j])
-                p, q = i, j
-        max_diag = max(abs(a[0][0]), abs(a[1][1]), abs(a[2][2]), 1e-300)
-        if max_off <= max_diag * 1e-15:
-            break
-
-        diff = a[q][q] - a[p][p]
-        if abs(a[p][q]) < abs(diff) * 1e-36:
-            t_val = a[p][q] / diff
-        else:
-            phi = diff / (2.0 * a[p][q])
-            t_val = 1.0 / (abs(phi) + math.sqrt(phi * phi + 1.0))
-            if phi < 0.0:
-                t_val = -t_val
-        c_val = 1.0 / math.sqrt(1.0 + t_val * t_val)
-        s_val = t_val * c_val
-        tau = s_val / (1.0 + c_val)
-
-        apq = a[p][q]
-        a[p][q] = 0.0
-        a[q][p] = 0.0
-        a[p][p] -= t_val * apq
-        a[q][q] += t_val * apq
-        for r in range(3):
-            if r != p and r != q:
-                arp = a[r][p]
-                arq = a[r][q]
-                a[r][p] = arp - s_val * (arq + tau * arp)
-                a[p][r] = a[r][p]
-                a[r][q] = arq + s_val * (arp - tau * arq)
-                a[q][r] = a[r][q]
-        for r in range(3):
-            vrp = v[r][p]
-            vrq = v[r][q]
-            v[r][p] = vrp - s_val * (vrq + tau * vrp)
-            v[r][q] = vrq + s_val * (vrp - tau * vrq)
-
-    evals = [a[0][0], a[1][1], a[2][2]]
-    order = sorted(range(3), key=lambda idx: evals[idx], reverse=True)
-    evals_sorted = [evals[i] for i in order]
-    v_sorted = [[v[row][i] for i in order] for row in range(3)]
-    return evals_sorted, v_sorted
-
-
-def _svd3(mat: list[list[float]]) -> tuple[list[list[float]], list[float], list[list[float]]]:
-    """Compute exact 3x3 SVD ``mat = U @ diag(S) @ Vt`` in pure Python."""
-    ata = _mat3_mul(_mat3_t(mat), mat)
-    evals, v_mat = _jacobi_eig_sym3(ata)
-    s_vals = [math.sqrt(max(ev, 0.0)) for ev in evals]
-
-    s_eps = max(s_vals[0] * 1e-12, 1e-300)
-    u_cols: list[list[float]] = []
-    for k in range(3):
-        v_col = [v_mat[r][k] for r in range(3)]
-        mv = _mat3_vec(mat, v_col)
-        if s_vals[k] > s_eps:
-            u_cols.append([x / s_vals[k] for x in mv])
-        else:
-            u_cols.append([0.0, 0.0, 0.0])
-
-    # Orthonormalize degenerate / near-zero singular columns cleanly
-    def _norm(vec: list[float]) -> float:
-        return math.sqrt(sum(x * x for x in vec))
-
-    def _dot(v1: list[float], v2: list[float]) -> float:
-        return sum(a * b for a, b in zip(v1, v2))
-
-    def _cross(v1: list[float], v2: list[float]) -> list[float]:
-        return [
-            v1[1] * v2[2] - v1[2] * v2[1],
-            v1[2] * v2[0] - v1[0] * v2[2],
-            v1[0] * v2[1] - v1[1] * v2[0],
-        ]
-
-    for k in range(3):
-        if _norm(u_cols[k]) < 1e-9:
-            # Pick canonical axis least aligned with prior columns
-            best_cand = [1.0, 0.0, 0.0]
-            best_len = -1.0
-            for axis in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]):
-                cand = axis[:]
-                for j in range(k):
-                    proj = _dot(cand, u_cols[j])
-                    cand = [cand[idx] - proj * u_cols[j][idx] for idx in range(3)]
-                clen = _norm(cand)
-                if clen > best_len:
-                    best_len = clen
-                    best_cand = cand
-            u_cols[k] = [x / max(best_len, 1e-12) for x in best_cand]
-        else:
-            for j in range(k):
-                proj = _dot(u_cols[k], u_cols[j])
-                u_cols[k] = [u_cols[k][idx] - proj * u_cols[j][idx] for idx in range(3)]
-            n_k = _norm(u_cols[k])
-            if n_k > 1e-12:
-                u_cols[k] = [x / n_k for x in u_cols[k]]
-
-    if s_vals[2] <= s_eps:
-        c2 = _cross(u_cols[0], u_cols[1])
-        nc2 = _norm(c2)
-        if nc2 > 1e-12:
-            u_cols[2] = [x / nc2 for x in c2]
-
-    u_mat = [[u_cols[col][row] for col in range(3)] for row in range(3)]
-    vt_mat = _mat3_t(v_mat)
-    return u_mat, s_vals, vt_mat
-
-
-def fit_sim3_umeyama_3d(
-    src_pts: list[tuple[float, float, float]],
-    dst_pts: list[tuple[float, float, float]],
-    with_scale: bool = True,
-) -> tuple[list[list[float]], float, float]:
-    """Fit exact 4x4 Sim(3) transform ``dst ≈ T @ src`` in pure Python.
-
-    Returns:
-        Tuple of ``(T_4x4, scale, max_fit_error_m)``.
-    """
-    n = len(src_pts)
-    if n < 3 or len(dst_pts) != n:
-        raise ValueError("fit_sim3_umeyama_3d requires >= 3 paired 3D points")
-
-    mu_s = [sum(p[i] for p in src_pts) / n for i in range(3)]
-    mu_d = [sum(p[i] for p in dst_pts) / n for i in range(3)]
-
-    xc = [[p[i] - mu_s[i] for i in range(3)] for p in src_pts]
-    yc = [[p[i] - mu_d[i] for i in range(3)] for p in dst_pts]
-
-    cov = [[0.0, 0.0, 0.0] for _ in range(3)]
-    var_s = 0.0
-    for xs, yd in zip(xc, yc):
-        var_s += xs[0] * xs[0] + xs[1] * xs[1] + xs[2] * xs[2]
-        for i in range(3):
-            for j in range(3):
-                cov[i][j] += yd[i] * xs[j]
-    var_s /= n
-    for i in range(3):
-        for j in range(3):
-            cov[i][j] /= n
-
-    u_mat, s_vals, vt_mat = _svd3(cov)
-    sign = [1.0, 1.0, 1.0]
-    if _mat3_det(u_mat) * _mat3_det(vt_mat) < 0.0:
-        sign[2] = -1.0
-    sign_mat = [[sign[0], 0.0, 0.0], [0.0, sign[1], 0.0], [0.0, 0.0, sign[2]]]
-    rot = _mat3_mul(_mat3_mul(u_mat, sign_mat), vt_mat)
-
-    if with_scale:
-        if var_s <= 0.0:
-            raise ValueError("Degenerate zero-variance source point set in fit_sim3_umeyama_3d")
-        scale = sum(s_vals[i] * sign[i] for i in range(3)) / var_s
-    else:
-        scale = 1.0
-
-    r_mu_s = _mat3_vec(rot, mu_s)
-    trans = [mu_d[i] - scale * r_mu_s[i] for i in range(3)]
-
-    t_mat = [
-        [scale * rot[0][0], scale * rot[0][1], scale * rot[0][2], trans[0]],
-        [scale * rot[1][0], scale * rot[1][1], scale * rot[1][2], trans[1]],
-        [scale * rot[2][0], scale * rot[2][1], scale * rot[2][2], trans[2]],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-
-    max_err = 0.0
-    for sp, dp in zip(src_pts, dst_pts):
-        pred = [t_mat[i][0] * sp[0] + t_mat[i][1] * sp[1] + t_mat[i][2] * sp[2] + t_mat[i][3] for i in range(3)]
-        err = math.sqrt(sum((pred[i] - dp[i]) ** 2 for i in range(3)))
-        if err > max_err:
-            max_err = err
-
-    return t_mat, scale, max_err
 
 
 def convert_utm_transform_to_ecef(
@@ -323,6 +123,7 @@ def evaluate_icp_quality_gate(
     min_scale: float = 0.90,
     max_scale: float = 1.10,
     max_tilt_deg: float = 5.0,
+    max_yaw_deg: float = 45.0,
     max_allowed_k4: float = 0.05,
     require_transform: bool = False,
     stage0_spacing_m: float = 0.04,
@@ -351,18 +152,16 @@ def evaluate_icp_quality_gate(
     k4_val = _safe_finite(max_abs_k4)
     spacing_f = _safe_finite(stage0_spacing_m)
     eff_max_median = (
-        max(max_median_15cm_m, 1.5 * spacing_f)
-        if (spacing_f is not None and spacing_f > 0.05)
-        else max_median_15cm_m
+        max(max_median_15cm_m, 1.5 * spacing_f) if (spacing_f is not None and spacing_f > 0.05) else max_median_15cm_m
     )
 
+    partial_ok = False
     if fitness is None:
         reasons.append("fitness_15cm=non_finite")
     elif fitness < min_fitness_15cm:
         has_partial_fields = all(
             k in metrics for k in ("overlap_fitness_15cm", "overlap_fraction", "inlier_count_15cm")
         )
-        partial_ok = False
         if has_partial_fields:
             ov_fit = _safe_finite(metrics.get("overlap_fitness_15cm"))
             ov_frac = _safe_finite(metrics.get("overlap_fraction"))
@@ -374,16 +173,53 @@ def evaluate_icp_quality_gate(
         if not partial_ok:
             reasons.append(f"fitness_15cm={fitness * 100:.1f}% < {min_fitness_15cm * 100:.0f}%")
 
+    if "normal_consistent_fitness_15cm" in metrics:
+        n_fit = _safe_finite(metrics.get("normal_consistent_fitness_15cm"))
+        if n_fit is None:
+            reasons.append("normal_consistent_fitness_15cm=non_finite")
+        elif (not partial_ok) and n_fit < 0.50 * min_fitness_15cm:
+            reasons.append(f"normal_inconsistent_fit({n_fit * 100:.1f}%)")
+        elif partial_ok and (fitness is None or fitness <= 0.0 or n_fit < 0.50 * fitness):
+            reasons.append(f"normal_inconsistent_fit({n_fit * 100:.1f}%)")
+
+    if "reverse_fitness_15cm" in metrics:
+        rev_fit = _safe_finite(metrics.get("reverse_fitness_15cm"))
+        if rev_fit is None:
+            reasons.append("reverse_fitness_15cm=non_finite")
+        elif rev_fit < 0.15:
+            reasons.append(f"reverse_fitness_low({rev_fit * 100:.1f}%)")
+
     if "normal_min_eig_ratio" in metrics:
         eig_ratio = _safe_finite(metrics.get("normal_min_eig_ratio"))
         if eig_ratio is None:
             reasons.append("normal_min_eig_ratio=non_finite")
-        else:
-            ov_frac_v = _safe_finite(metrics.get("overlap_fraction"))
-            if min_normal_eig_ratio > 0.0 and eig_ratio < min_normal_eig_ratio:
-                reasons.append(f"normal_min_eig_ratio={eig_ratio:.4f} < {min_normal_eig_ratio:.4f}")
-            elif eig_ratio < 0.005 and ov_frac_v is not None and ov_frac_v < 0.35:
-                reasons.append(f"planar_degenerate_overlap(normal_min_eig_ratio={eig_ratio:.4f})")
+        elif min_normal_eig_ratio > 0.0 and eig_ratio < min_normal_eig_ratio:
+            reasons.append(f"normal_min_eig_ratio={eig_ratio:.4f} < {min_normal_eig_ratio:.4f}")
+        elif eig_ratio < 0.005:
+            reasons.append(f"planar_degenerate_overlap(normal_min_eig_ratio={eig_ratio:.4f})")
+
+    if "z_observability" in metrics:
+        z_obs = _safe_finite(metrics.get("z_observability"))
+        h_inl = _safe_finite(metrics.get("horiz_inlier_count", 0))
+        if z_obs is None:
+            reasons.append("z_observability=non_finite")
+        elif z_obs < 0.025 and (h_inl is None or h_inl < 30.0):
+            reasons.append(f"z_unobservable(z_obs={z_obs:.4f},horiz_inliers={int(h_inl or 0)})")
+
+    if "horiz_overlap_count" in metrics and "horiz_dz_abs_median_m" in metrics:
+        h_ov = _safe_finite(metrics.get("horiz_overlap_count"))
+        h_dz = _safe_finite(metrics.get("horiz_dz_abs_median_m"))
+        if h_ov is None or h_dz is None:
+            reasons.append("horiz_z_metrics=non_finite")
+        elif h_ov >= 50.0 and h_dz > max(0.15, 1.8 * eff_max_median):
+            reasons.append(f"horiz_z_mismatch(dZ_med={h_dz * 100:.1f}cm,n={int(h_ov)})")
+
+    if "hessian_6dof_cond" in metrics:
+        cond6 = _safe_finite(metrics.get("hessian_6dof_cond"))
+        if cond6 is None:
+            reasons.append("hessian_6dof_cond=non_finite")
+        elif cond6 > 2500.0:
+            reasons.append(f"ill_conditioned_6dof(cond={cond6:.1f})")
 
     if med_err is None:
         reasons.append("median_15cm=non_finite")
@@ -399,6 +235,13 @@ def evaluate_icp_quality_gate(
         reasons.append("tilt=non_finite")
     elif tilt_deg > max_tilt_deg:
         reasons.append(f"tilt={tilt_deg:.2f}deg > {max_tilt_deg:.1f}deg")
+
+    if "yaw_deg" in metrics:
+        yaw_val = _safe_finite(metrics.get("yaw_deg"))
+        if yaw_val is None:
+            reasons.append("yaw_deg=non_finite")
+        elif abs(yaw_val) > max_yaw_deg:
+            reasons.append(f"|yaw|={abs(yaw_val):.2f}deg > {max_yaw_deg:.1f}deg")
 
     if k4_val is None:
         reasons.append("|k4|=non_finite")
@@ -898,7 +741,11 @@ def _compute_island_utm_frame(
         epsg = compute_metric_epsg(float(origin_wgs.x), float(origin_wgs.y))
         utm_crs = Metashape.CoordinateSystem(f"EPSG::{epsg}")
         origin_utm = utm_crs.project(origin_ecef)
-        shift_xyz = (round(float(origin_utm.x), 1), round(float(origin_utm.y), 1), round(float(origin_utm.z), 1))
+        shift_xyz = (
+            round(float(origin_utm.x) / 100.0) * 100.0,
+            round(float(origin_utm.y) / 100.0) * 100.0,
+            round(float(origin_utm.z) / 200.0) * 200.0,
+        )
         return utm_crs, shift_xyz, epsg
     except Exception:
         return None
@@ -1184,9 +1031,51 @@ def _compute_island_probe_span(chunk: Any) -> float:
             return 20.0
         dx = max(c[0] for c in coords) - min(c[0] for c in coords)
         dy = max(c[1] for c in coords) - min(c[1] for c in coords)
-        return max(20.0, min(200.0, 0.25 * math.hypot(dx, dy)))
+        dz = max(c[2] for c in coords) - min(c[2] for c in coords)
+        return max(20.0, min(200.0, 0.25 * math.sqrt(dx * dx + dy * dy + dz * dz)))
     except Exception:
         return 20.0
+
+
+def _lock_tiny_island_intrinsics_from_main(target_ch: Any, main_ch: Any) -> int:
+    """Lock calibration on tiny (<30 cam) island sensors matching a >=30-cam calibrated main sensor."""
+    main_cams = getattr(main_ch, "cameras", None) or []
+    tgt_cams = getattr(target_ch, "cameras", None) or []
+    if len(main_cams) < 30 or not (0 < len(tgt_cams) < 30):
+        return 0
+
+    def _sig(s: Any) -> tuple[Any, Any, str, float]:
+        fl = _parse_float(getattr(s, "focal_length", None))
+        return (
+            getattr(s, "width", None),
+            getattr(s, "height", None),
+            str(getattr(s, "model", None) or "").strip(),
+            round(fl, 2) if fl is not None else 0.0,
+        )
+
+    main_sensors: dict[tuple[Any, Any, str, float], Any] = {}
+    for s in getattr(main_ch, "sensors", None) or []:
+        if getattr(s, "calibration", None) is not None:
+            main_sensors[_sig(s)] = s.calibration
+
+    locked = 0
+    for ts in getattr(target_ch, "sensors", None) or []:
+        if getattr(ts, "fixed", False):
+            continue
+        m_cal = main_sensors.get(_sig(ts))
+        t_cal = getattr(ts, "calibration", None)
+        if m_cal is None or t_cal is None:
+            continue
+        try:
+            for attr in ("f", "cx", "cy", "k1", "k2", "k3", "k4", "p1", "p2", "b1", "b2"):
+                if hasattr(m_cal, attr) and hasattr(t_cal, attr):
+                    setattr(t_cal, attr, getattr(m_cal, attr))
+            ts.calibration = t_cal
+            ts.fixed = True
+            locked += 1
+        except Exception:
+            pass
+    return locked
 
 
 def bridge_disconnected_islands(
@@ -1209,6 +1098,8 @@ def bridge_disconnected_islands(
     keypoint_limit_per_mpx: int = 0,
     tiepoint_limit: int | None = None,
     min_island_cams: int = 12,
+    run_gradual_selection: bool = False,
+    adaptive_fitting: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Register disconnected overlapping islands and unaligned close-range clusters via CPU Open3D ICP.
 
@@ -1284,6 +1175,8 @@ def bridge_disconnected_islands(
                 if cam is not None:
                     cam.transform = None
                     cam.enabled = False
+                    if getattr(cam, "reference", None) is not None:
+                        cam.reference.enabled = False
                     quarantined_cnt += 1
         if quarantined_cnt:
             try:
@@ -1387,6 +1280,19 @@ def bridge_disconnected_islands(
                 ch_main.resetRegion()
             except Exception:
                 pass
+        if (
+            run_gradual_selection
+            and getattr(ch_main, "tie_points", None) is not None
+            and getattr(ch_main.tie_points, "points", None)
+        ):
+            try:
+                from autometashape.core.filtering import filter_tie_points
+
+                filter_tie_points(ch_main, adaptive_fitting=bool(adaptive_fitting))
+                if hasattr(ch_main, "resetRegion"):
+                    ch_main.resetRegion()
+            except Exception as exc:
+                print(f"  [ICP Bridge] Main block gradual selection note: {exc}", flush=True)
 
         for d_idx, d_ids in enumerate(distant_comp_ids, 1):
             if not d_ids:
@@ -1397,10 +1303,38 @@ def bridge_disconnected_islands(
             rm_dist = [c for c in ch_dist.cameras if _cam_identity(c) not in d_ids]
             if rm_dist:
                 ch_dist.remove(rm_dist)
+            _apply_island_rolling_shutter_policy(ch_dist, bool(rolling_shutter))
+            if hasattr(ch_dist, "updateTransform"):
+                try:
+                    ch_dist.updateTransform()
+                except Exception:
+                    pass
+            try:
+                optimize_cameras_no_k4(ch_dist, tiepoint_covariance=True)
+            except Exception as exc:
+                print(f"  [ICP Bridge] Distant #{d_idx} optimization note: {exc}", flush=True)
+            if (
+                run_gradual_selection
+                and getattr(ch_dist, "tie_points", None) is not None
+                and getattr(ch_dist.tie_points, "points", None)
+            ):
+                try:
+                    from autometashape.core.filtering import filter_tie_points
+
+                    filter_tie_points(ch_dist, adaptive_fitting=bool(adaptive_fitting))
+                except Exception:
+                    pass
+            for _fn in ("updateTransform", "resetRegion"):
+                if hasattr(ch_dist, _fn):
+                    try:
+                        getattr(ch_dist, _fn)()
+                    except Exception:
+                        pass
             distant_chunks.append(ch_dist)
 
         # 2. Prepare all candidate island & rescue chunks BEFORE choosing Stage-0 target backbone
         candidate_chunks: list[tuple[str, Any]] = []
+        orig_z0_map = _read_z0_applied_map(orig_chunk)
 
         for idx, comp_ids in enumerate(bridge_candidate_ids, 1):
             if not comp_ids:
@@ -1411,9 +1345,9 @@ def bridge_disconnected_islands(
             to_remove = [c for c in ch_isl.cameras if _cam_identity(c) not in comp_ids]
             if to_remove:
                 ch_isl.remove(to_remove)
-            # Physics-aware RS policy: disable on close-range orbits (<25m) to avoid scale collapse,
-            # preserve Regularized on high-altitude aerial survey blocks.
+            # Physics-aware RS policy & tiny-island intrinsic lock from calibrated main block
             _apply_island_rolling_shutter_policy(ch_isl, bool(rolling_shutter))
+            _lock_tiny_island_intrinsics_from_main(ch_isl, ch_main)
             if hasattr(ch_isl, "updateTransform"):
                 try:
                     ch_isl.updateTransform()
@@ -1429,6 +1363,17 @@ def bridge_disconnected_islands(
                         getattr(ch_isl, _fn)()
                     except Exception:
                         pass
+            if (
+                run_gradual_selection
+                and getattr(ch_isl, "tie_points", None) is not None
+                and getattr(ch_isl.tie_points, "points", None)
+            ):
+                try:
+                    from autometashape.core.filtering import filter_tie_points
+
+                    filter_tie_points(ch_isl, adaptive_fitting=bool(adaptive_fitting))
+                except Exception:
+                    pass
             isl_min_cams = min(eff_min_cams, len(comp_ids))
             isolated_isl = _isolate_coherent_sub_islands(
                 ch_isl,
@@ -1456,7 +1401,9 @@ def bridge_disconnected_islands(
                     ch_res.crs = orig_crs_ref
                 except Exception:
                     pass
-            # Sync projected/normalized GPS priors so addPhotos() WGS84 EXIF never teleports in projected chunks
+            # Sync projected/normalized GPS priors & applied TakeoffZ0 map to prevent double shifts
+            if orig_z0_map:
+                _write_z0_applied_map(ch_res, dict(orig_z0_map))
             for cam in ch_res.cameras:
                 c_ref = getattr(cam, "reference", None)
                 if c_ref is None:
@@ -1510,7 +1457,20 @@ def bridge_disconnected_islands(
                     )
                     island_reports.append({"id": f"rescue_{idx}", "passed": False, "reasons": ["insufficient_aligned"]})
                     continue
+                _apply_island_rolling_shutter_policy(ch_res, bool(rolling_shutter))
+                _lock_tiny_island_intrinsics_from_main(ch_res, ch_main)
                 optimize_cameras_no_k4(ch_res, tiepoint_covariance=True)
+                if (
+                    run_gradual_selection
+                    and getattr(ch_res, "tie_points", None) is not None
+                    and getattr(ch_res.tie_points, "points", None)
+                ):
+                    try:
+                        from autometashape.core.filtering import filter_tie_points
+
+                        filter_tie_points(ch_res, adaptive_fitting=bool(adaptive_fitting))
+                    except Exception:
+                        pass
                 isolated_res = _isolate_coherent_sub_islands(
                     ch_res,
                     label_prefix=f"rescue_{idx}",
@@ -1537,7 +1497,7 @@ def bridge_disconnected_islands(
             unit_scale = crs_linear_unit_to_meters(main_crs_ref) if metric_crs else 1.0
             main_al = [c for c in ch_main.cameras if getattr(c, "transform", None) and getattr(c, "enabled", True)]
             main_score, main_cells, main_n, main_has_sp = compute_block_backbone_score(
-                main_al, metric_crs=metric_crs, unit_to_m=unit_scale
+                main_al, metric_crs=metric_crs, unit_to_m=unit_scale, crs=main_crs_ref
             )
             if main_has_sp:
                 best_promo: tuple[int, str, Any, float, int, int] | None = None
@@ -1548,7 +1508,7 @@ def bridge_disconnected_islands(
                     if len(cand_al) < eff_min_cams:
                         continue
                     c_score, c_cells, c_n, c_has_sp = compute_block_backbone_score(
-                        cand_al, metric_crs=metric_crs, unit_to_m=unit_scale
+                        cand_al, metric_crs=metric_crs, unit_to_m=unit_scale, crs=main_crs_ref
                     )
                     if not c_has_sp:
                         continue
@@ -1559,9 +1519,9 @@ def bridge_disconnected_islands(
                         {c.key: c for c in cand_al},
                         strong_adj=cand_strong_adj,
                     )
-                    if not rig["is_rigid"]:
+                    if not rig["is_rigid"] or rig.get("is_catastrophic", False):
                         continue
-                    if c_cells >= max(2 * main_cells, main_cells + 3) and c_score > 1.25 * main_score:
+                    if c_cells >= max(2 * main_cells, main_cells + 2) and c_score > 1.25 * main_score:
                         if best_promo is None or (c_score, c_n) > (best_promo[3], best_promo[5]):
                             best_promo = (c_idx, c_id, ch_cand, c_score, c_cells, c_n)
 
@@ -1577,27 +1537,41 @@ def bridge_disconnected_islands(
                     old_main = ch_main
                     ch_main = ch_best
                     was_promoted = True
-                    # Harden newly promoted backbone via gradual selection and preserve GCP markers
-                    if getattr(ch_main, "tie_points", None) is not None and getattr(ch_main.tie_points, "points", None):
+                    # Harden newly promoted backbone via gradual selection & re-optimize if needed
+                    if (
+                        not run_gradual_selection
+                        and getattr(ch_main, "tie_points", None) is not None
+                        and getattr(ch_main.tie_points, "points", None)
+                    ):
                         try:
                             from autometashape.core.filtering import execute_usgs_gradual_selection
 
                             execute_usgs_gradual_selection(ch_main)
+                            optimize_cameras_no_k4(ch_main, tiepoint_covariance=True)
+                            if hasattr(ch_main, "resetRegion"):
+                                ch_main.resetRegion()
                         except Exception as exc:
                             print(f"  [ICP Bridge] Promoted backbone gradual selection note: {exc}", flush=True)
                     orig_markers = list(getattr(orig_chunk, "markers", None) or [])
-                    has_no_markers = not list(getattr(ch_main, "markers", None) or [])
-                    if orig_markers and has_no_markers and hasattr(ch_main, "addMarker"):
+                    existing_mk_labels = {
+                        str(getattr(m, "label", "") or "") for m in (getattr(ch_main, "markers", None) or [])
+                    }
+                    if orig_markers and hasattr(ch_main, "addMarker"):
                         new_cam_by_path: dict[str, Any] = {}
                         for nc in getattr(ch_main, "cameras", None) or []:
                             np_path = getattr(getattr(nc, "photo", None), "path", "") or ""
                             if np_path:
                                 new_cam_by_path[os.path.normcase(os.path.abspath(np_path))] = nc
                         for mk in orig_markers:
+                            mk_label = str(getattr(mk, "label", "") or "")
+                            if mk_label and mk_label in existing_mk_labels:
+                                continue
                             try:
                                 new_mk = ch_main.addMarker()
                                 if hasattr(mk, "label"):
                                     new_mk.label = mk.label
+                                    if mk_label:
+                                        existing_mk_labels.add(mk_label)
                                 if hasattr(mk, "reference") and hasattr(new_mk, "reference"):
                                     if getattr(mk.reference, "location", None) is not None:
                                         new_mk.reference.location = mk.reference.location
@@ -1684,6 +1658,7 @@ def bridge_disconnected_islands(
         target_ply_cache: dict[tuple[Any, int, tuple[float, float, float]], str] = {}
         stage0_built: dict[str, bool] = {}
         attempted_targets: dict[str, set[Any]] = {isl_id: set() for isl_id, _ch in candidate_chunks}
+        failed_main_ids: set[str] = set()
         last_failure_reasons: dict[str, list[str]] = {}
         accepted_pool: list[Any] = [ch_main]
         main_spacing = _stage0_spacings.get(getattr(ch_main, "key", id(ch_main)), 0.04)
@@ -1694,15 +1669,24 @@ def bridge_disconnected_islands(
             u_m = crs_linear_unit_to_meters(b_crs) if m_crs else 1.0
             cams_a = [c for c in getattr(ch_a, "cameras", None) or [] if c.transform and c.enabled]
             cams_b = [c for c in getattr(ch_b, "cameras", None) or [] if c.transform and c.enabled]
-            bounds_a = _compute_main_xy_bounds(cams_a, metric_crs=m_crs, unit_to_m=u_m)
-            bounds_b = _compute_main_xy_bounds(cams_b, metric_crs=m_crs, unit_to_m=u_m)
+            bounds_a = _compute_block_bounds_enu(cams_a, metric_crs=m_crs, unit_to_m=u_m, crs=b_crs)
+            bounds_b = _compute_block_bounds_enu(cams_b, metric_crs=m_crs, unit_to_m=u_m, crs=b_crs)
             if bounds_a is None or bounds_b is None:
                 return None
             return _symmetric_bounds_overlap_ratio(
-                cams_a, bounds_a, cams_b, bounds_b, metric_crs=m_crs, overlap_margin_m=35.0, unit_to_m=u_m
+                cams_a,
+                bounds_a,
+                cams_b,
+                bounds_b,
+                metric_crs=m_crs,
+                overlap_margin_m=35.0,
+                unit_to_m=u_m,
+                crs=b_crs,
             )
 
         def _pick_target_for(isl_id: str, ch_isl: Any) -> Any | None:
+            if isl_id in failed_main_ids:
+                return None
             tried = attempted_targets.setdefault(isl_id, set())
             best_target: Any | None = None
             best_ov = -1.0
@@ -1729,7 +1713,8 @@ def bridge_disconnected_islands(
             for isl_id, ch_isl in pending:
                 tgt_ch = _pick_target_for(isl_id, ch_isl)
                 if tgt_ch is None:
-                    next_pending.append((isl_id, ch_isl))
+                    if isl_id not in failed_main_ids:
+                        next_pending.append((isl_id, ch_isl))
                     continue
                 attempted_targets[isl_id].add(getattr(tgt_ch, "key", id(tgt_ch)))
                 al_cams = [c for c in ch_isl.cameras if c.transform and c.enabled]
@@ -1742,6 +1727,10 @@ def bridge_disconnected_islands(
                 if not stage0_built[isl_id]:
                     island_reports.append({"id": isl_id, "passed": False, "reasons": ["stage0_cloud_failed"]})
                     continue
+
+                isl_spacing = _stage0_spacings.get(getattr(ch_isl, "key", id(ch_isl)), 0.04)
+                tgt_spacing = _stage0_spacings.get(getattr(tgt_ch, "key", id(tgt_ch)), main_spacing)
+                pair_spacing = max(tgt_spacing, isl_spacing)
 
                 utm_info = _compute_island_utm_frame(ch_isl, tgt_ch)
                 if utm_info is None:
@@ -1791,6 +1780,20 @@ def bridge_disconnected_islands(
                     island_reports.append({"id": isl_id, "passed": False, "reasons": [f"ply_export:{exc}"]})
                     continue
 
+                def _reject_or_defer(
+                    rlist: list[str],
+                    _isl_id: str = isl_id,
+                    _tgt_ch: Any = tgt_ch,
+                    _ch_isl: Any = ch_isl,
+                    _next_pending: list[Any] = next_pending,
+                ) -> None:
+                    last_failure_reasons[_isl_id] = list(rlist)
+                    if _tgt_ch is ch_main:
+                        failed_main_ids.add(_isl_id)
+                        island_reports.append({"id": _isl_id, "passed": False, "reasons": list(rlist)})
+                    else:
+                        _next_pending.append((_isl_id, _ch_isl))
+
                 try:
                     proc = subprocess.run(
                         [
@@ -1803,21 +1806,21 @@ def bridge_disconnected_islands(
                             isl_ply,
                             "--output",
                             res_json,
+                            "--stage0-spacing",
+                            f"{pair_spacing:.4f}",
                             "--colored-refine",
                         ],
                         env=_clean_bridge_env(),
                         timeout=icp_timeout_s,
                     )
                     if proc.returncode != 0 or not os.path.isfile(res_json):
-                        last_failure_reasons[isl_id] = [f"worker_rc_{proc.returncode}"]
-                        next_pending.append((isl_id, ch_isl))
+                        _reject_or_defer([f"worker_rc_{proc.returncode}"])
                         continue
                     with open(res_json, "r", encoding="utf-8") as f:
                         metrics = json.load(f)
                 except Exception as exc:
                     print(f"  [ICP Bridge] Worker failed for {isl_id}: {exc}", flush=True)
-                    last_failure_reasons[isl_id] = [f"worker_error:{exc}"]
-                    next_pending.append((isl_id, ch_isl))
+                    _reject_or_defer([f"worker_error:{exc}"])
                     continue
                 finally:
                     if os.path.isfile(isl_ply):
@@ -1831,15 +1834,14 @@ def bridge_disconnected_islands(
                     metrics,
                     max_abs_k4=max_k4,
                     require_transform=True,
-                    stage0_spacing_m=main_spacing,
+                    stage0_spacing_m=pair_spacing,
                 )
                 if not passed:
                     print(
                         f"  [ICP Quality Gate] Deferred/Rejected {isl_id} vs target: {', '.join(reasons)}",
                         flush=True,
                     )
-                    last_failure_reasons[isl_id] = list(reasons) if reasons else ["quality_gate_failed"]
-                    next_pending.append((isl_id, ch_isl))
+                    _reject_or_defer(list(reasons) if reasons else ["quality_gate_failed"])
                     continue
 
                 isl_probe_span = _compute_island_probe_span(ch_isl)
@@ -1851,8 +1853,7 @@ def bridge_disconnected_islands(
                         f"  [ICP Quality Gate] REJECTED {isl_id}: UTM->ECEF fit error {fit_mm:.2f}mm > 50.0mm.",
                         flush=True,
                     )
-                    last_failure_reasons[isl_id] = [f"utm_ecef_fit:{fit_mm:.2f}mm"]
-                    next_pending.append((isl_id, ch_isl))
+                    _reject_or_defer([f"utm_ecef_fit:{fit_mm:.2f}mm"])
                     continue
                 print(
                     f"  [ICP Quality Gate] PASSED {isl_id} (EPSG::{epsg}, UTM->ECEF={fit_mm:.3f}mm): "
@@ -1892,6 +1893,54 @@ def bridge_disconnected_islands(
             _clear_stage0_dense_assets(ch_main)
             for _mc in merge_sources:
                 _clear_stage0_dense_assets(_mc)
+
+            # Deduplicate GCP markers present on ch_main from secondary merge_sources before merging
+            main_mk_labels = {
+                str(getattr(m, "label", "") or "")
+                for m in (getattr(ch_main, "markers", None) or [])
+                if getattr(m, "label", None)
+            }
+            if main_mk_labels:
+                for _mc in merge_sources:
+                    mc_markers = list(getattr(_mc, "markers", None) or [])
+                    dup_markers = [m for m in mc_markers if str(getattr(m, "label", "") or "") in main_mk_labels]
+                    if dup_markers and hasattr(_mc, "remove"):
+                        try:
+                            _mc.remove(dup_markers)
+                        except Exception:
+                            pass
+
+            # Sample 3D tie points + camera centers in world/ECEF space from all chunks prior to merge
+            sampled_tp_world_pts: list[Any] = []
+            sampled_cam_world_pts: list[Any] = []
+            for _sc in [ch_main] + merge_sources:
+                try:
+                    sc_mat = getattr(getattr(_sc, "transform", None), "matrix", None)
+                    if sc_mat is None:
+                        continue
+                    tp_sc = getattr(_sc, "tie_points", None)
+                    tp_pts_sc = getattr(tp_sc, "points", None) if tp_sc is not None else None
+                    if tp_pts_sc:
+                        stride_tp = max(1, len(tp_pts_sc) // 2000)
+                        for idx_tp in range(0, len(tp_pts_sc), stride_tp):
+                            pt = tp_pts_sc[idx_tp]
+                            if not getattr(pt, "valid", True):
+                                continue
+                            coord = getattr(pt, "coord", None)
+                            if coord is not None:
+                                w_c = getattr(coord, "w", 1.0)
+                                if abs(w_c) <= 1e-12:
+                                    continue
+                                sampled_tp_world_pts.append(
+                                    sc_mat.mulp(Metashape.Vector([coord.x / w_c, coord.y / w_c, coord.z / w_c]))
+                                )
+                    for _cam in getattr(_sc, "cameras", None) or []:
+                        if getattr(_cam, "transform", None) and getattr(_cam, "enabled", True):
+                            c_pos = getattr(_cam, "center", None)
+                            if c_pos is not None:
+                                sampled_cam_world_pts.append(sc_mat.mulp(c_pos))
+                except Exception:
+                    pass
 
             # Capture main block's ground-to-sky region AND transform before mergeChunks(merge_tiepoints=False)
             saved_main_region = None
@@ -1934,7 +1983,7 @@ def bridge_disconnected_islands(
                     reg.center = new_center
                     reg.size = new_size
                     reg.rot = new_rot
-                    # Union-expand horizontally and vertically if accepted/distant chunks extend beyond main box
+                    # Union-expand to cover camera centers (100%) and robust MAD/percentile-clamped tie points
                     try:
                         rot_t = new_rot.t()
                         loc_c = rot_t * new_center
@@ -1943,13 +1992,20 @@ def bridge_disconnected_islands(
                         expanded = False
                         pad_xy = 0.05 * max(new_size.x, new_size.y)
                         pad_z = 0.05 * new_size.z
-                        for cam in merged.cameras:
-                            if not getattr(cam, "transform", None) or not getattr(cam, "enabled", True):
-                                continue
-                            c_pos = getattr(cam, "center", None)
-                            if c_pos is None:
-                                continue
-                            lc = rot_t * c_pos
+                        m_inv = merged_mat.inv() if merged_mat is not None else None
+                        cam_locals: list[Any] = []
+                        if m_inv is not None and sampled_cam_world_pts:
+                            for wp in sampled_cam_world_pts:
+                                cam_locals.append(m_inv.mulp(wp))
+                        else:
+                            for cam in merged.cameras:
+                                if not getattr(cam, "transform", None) or not getattr(cam, "enabled", True):
+                                    continue
+                                c_pos = getattr(cam, "center", None)
+                                if c_pos is not None:
+                                    cam_locals.append(c_pos)
+                        for pt_loc in cam_locals:
+                            lc = rot_t * pt_loc
                             for axis, pad in ((0, pad_xy), (1, pad_xy), (2, pad_z)):
                                 val = lc[axis]
                                 if val - pad < l_min[axis]:
@@ -1958,6 +2014,39 @@ def bridge_disconnected_islands(
                                 if val + pad > l_max[axis]:
                                     l_max[axis] = val + pad
                                     expanded = True
+                        if m_inv is not None and sampled_tp_world_pts:
+                            raw_sc = getattr(getattr(merged, "transform", None), "scale", None)
+                            eff_scale = (
+                                float(raw_sc)
+                                if isinstance(raw_sc, (int, float)) and math.isfinite(raw_sc) and raw_sc > 1e-6
+                                else 1.0
+                            )
+                            tp_lcs = [rot_t * m_inv.mulp(wp) for wp in sampled_tp_world_pts]
+                            for axis, pad in ((0, pad_xy), (1, pad_xy), (2, pad_z)):
+                                vals = sorted(float(lc[axis]) for lc in tp_lcs)
+                                if not vals:
+                                    continue
+                                n_v = len(vals)
+                                if n_v >= 10:
+                                    p01 = vals[max(0, int(0.01 * (n_v - 1)))]
+                                    p99 = vals[min(n_v - 1, int(0.99 * (n_v - 1)))]
+                                    q25 = vals[max(0, int(0.25 * (n_v - 1)))]
+                                    q75 = vals[min(n_v - 1, int(0.75 * (n_v - 1)))]
+                                    med = vals[n_v // 2]
+                                    mad = _median([abs(v - med) for v in vals])
+                                    sigma = 1.4826 * mad
+                                    half_cap = max(6.0 * sigma, 3.0 * (q75 - q25), 100.0 / eff_scale)
+                                    lo_v = max(p01, med - half_cap)
+                                    hi_v = min(p99, med + half_cap)
+                                else:
+                                    lo_v, hi_v = vals[0], vals[-1]
+                                if lo_v <= hi_v:
+                                    if lo_v - pad < l_min[axis]:
+                                        l_min[axis] = lo_v - pad
+                                        expanded = True
+                                    if hi_v + pad > l_max[axis]:
+                                        l_max[axis] = hi_v + pad
+                                        expanded = True
                         if expanded:
                             mid_exp = Metashape.Vector([(l_min[i] + l_max[i]) * 0.5 for i in range(3)])
                             reg.center = new_rot * mid_exp
@@ -1965,6 +2054,11 @@ def bridge_disconnected_islands(
                     except Exception:
                         pass
                     merged.region = reg
+                    try:
+                        if getattr(merged, "meta", None) is not None:
+                            merged.meta["_autometashape_icp_merged_bounds"] = "1"
+                    except Exception:
+                        pass
                 except Exception:
                     pass
 

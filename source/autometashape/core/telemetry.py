@@ -136,6 +136,7 @@ def _is_supported_image_file(filename: str) -> bool:
     """Return True for non-hidden supported images (skips macOS AppleDouble '._*' dotfiles)."""
     return bool(filename) and not filename.startswith(".") and filename.lower().endswith(SUPPORTED_IMAGE_EXTS)
 
+
 # Professional Camera Optics & Sensor Database for Aerial Photogrammetry Payloads
 CAMERA_HARDWARE_DB: dict[str, dict] = {
     # DJI Enterprise & High-End Payloads (Mechanical Leaf / Global Shutters)
@@ -953,9 +954,7 @@ def discover_image_subfolder_groups(
     # Only exclude output_dir when it is strictly a proper subdirectory inside images_dir
     # (never when output_dir == images_dir or output_dir is an ancestor of images_dir).
     exclude_output = bool(
-        abs_output
-        and _is_same_or_subpath(abs_output, abs_images)
-        and not _is_same_or_subpath(abs_images, abs_output)
+        abs_output and _is_same_or_subpath(abs_output, abs_images) and not _is_same_or_subpath(abs_images, abs_output)
     )
     exclude_patterns = parse_exclude_folder_patterns(exclude_folders)
     excluded_dirs: list[str] = []
@@ -1098,7 +1097,7 @@ def classify_sensor_shutter(
     if "l2d" in combined_name:
         return "rolling"
     if make_s.lower() == "dji" or is_dji_drone:
-        if any(k in combined_name for k in ["fc6310", "m3e", "m4e", "p1", "x7", "x4s", "zenmuse l2", "m3m"]):
+        if re.search(r"\b(?:fc6310|m3e|m4e|p1|x7|x4s|zenmuse[- ]?l2|m3m)\b", combined_name):
             return "mechanical"
         return "rolling"
     if re.search(r"\b(?:mavic|mini|air|smartphone|iphone|gopro)\b", combined_name):
@@ -1191,15 +1190,21 @@ def analyze_survey_physics(
                     except (ValueError, TypeError):
                         pass
                 if c.reference and getattr(c.reference, "enabled", True) and c.reference.location:
-                    lon = c.reference.location.x
-                    lat = c.reference.location.y
+                    lon = float(c.reference.location.x)
+                    lat = float(c.reference.location.y)
                     alt = c.reference.location.z
-                    if abs(lat) > 0.001 or abs(lon) > 0.001:
+                    if (
+                        math.isfinite(lat)
+                        and math.isfinite(lon)
+                        and -90.0 <= lat <= 90.0
+                        and -180.0 <= lon <= 180.0
+                        and (abs(lat) > 0.001 or abs(lon) > 0.001)
+                    ):
                         lats.append(lat)
                         lons.append(lon)
                         coords.append((lat, lon))
-                        if alt is not None:
-                            alts.append(alt)
+                        if alt is not None and math.isfinite(float(alt)):
+                            alts.append(float(alt))
                 rel_alt_val = None
                 if "DJI/RelativeAltitude" in meta:
                     try:
@@ -1236,12 +1241,21 @@ def analyze_survey_physics(
     if not has_meta:
         for path in sampled:
             t = extract_image_telemetry(path)
-            if t["has_gps"] and (abs(t["lat"]) > 0.001 or abs(t["lon"]) > 0.001):
-                lats.append(t["lat"])
-                lons.append(t["lon"])
-                coords.append((t["lat"], t["lon"]))
-                if t["alt"] is not None:
-                    alts.append(t["alt"])
+            if (
+                t["has_gps"]
+                and t["lat"] is not None
+                and t["lon"] is not None
+                and math.isfinite(float(t["lat"]))
+                and math.isfinite(float(t["lon"]))
+                and -90.0 <= float(t["lat"]) <= 90.0
+                and -180.0 <= float(t["lon"]) <= 180.0
+                and (abs(t["lat"]) > 0.001 or abs(t["lon"]) > 0.001)
+            ):
+                lats.append(float(t["lat"]))
+                lons.append(float(t["lon"]))
+                coords.append((float(t["lat"]), float(t["lon"])))
+                if t["alt"] is not None and math.isfinite(float(t["alt"])):
+                    alts.append(float(t["alt"]))
             if t.get("relative_alt") is not None:
                 rel_alts.append(t["relative_alt"])
             mk = t.get("make", "")
@@ -1323,19 +1337,15 @@ def analyze_survey_physics(
         shutter = classify_sensor_shutter(make=primary_make, model=primary_model, xmp_shutter=primary_xmp)
         sensor_name = f"{primary_make} {primary_model}".strip() or "Standard Optical Sensor"
 
-    # Flight altitude AGL
+    # Flight altitude AGL (never mistake terrain elevation range for AGL flying height)
     flight_height_m = None
     if rel_alts:
         valid_rel = [a for a in rel_alts if a > 1.0]
         if valid_rel:
             flight_height_m = sum(valid_rel) / len(valid_rel)
     if flight_height_m is None and alts and len(alts) >= 2:
-        alt_range = max(alts) - min(alts)
-        if 10.0 < alt_range <= 250.0:
-            flight_height_m = alt_range
-        elif 5.0 <= min(alts) <= 400.0:
-            # Only treat MSL min(alts) as plausible AGL when near sea level; highland plateaus (e.g. 1500m MSL)
-            # must fall through to the safe default aerial AGL rather than distorting GSD/overlap.
+        alt_range_chk = max(alts) - min(alts)
+        if alt_range_chk <= 20.0 and 5.0 <= min(alts) <= 150.0:
             flight_height_m = min(alts)
     if flight_height_m is None or flight_height_m < 5.0:
         flight_height_m = 75.0  # reasonable aerial flight default
@@ -1345,23 +1355,50 @@ def analyze_survey_physics(
     if flight_height_m and avg_f and avg_w:
         gsd_cm = (flight_height_m * sensor_w_mm) / (avg_f * avg_w) * 100.0
 
-    # Geographic footprint and relief ratio
+    # Geographic footprint and relief ratio (outlier-trimmed via MAD to reject corrupt GPS frames)
     span_m = 0.0
     alt_span_m = 0.0
     if has_gps and len(lats) >= 2:
-        min_lat, max_lat = min(lats), max(lats)
-        # Antimeridian-safe longitude span via circular mean reference
         mean_lon = math.degrees(
             math.atan2(sum(math.sin(math.radians(x)) for x in lons), sum(math.cos(math.radians(x)) for x in lons))
         )
         wrapped_dlons = [((x - mean_lon + 180.0) % 360.0) - 180.0 for x in lons]
-        min_lon = mean_lon + min(wrapped_dlons)
-        max_lon = mean_lon + max(wrapped_dlons)
+        eff_lats = lats
+        eff_dlons = wrapped_dlons
+        if len(lats) >= 10:
+            s_lats = sorted(lats)
+            s_dlons = sorted(wrapped_dlons)
+            med_lat = s_lats[len(s_lats) // 2]
+            med_dlon = s_dlons[len(s_dlons) // 2]
+            mad_lat = sorted(abs(v - med_lat) for v in s_lats)[len(s_lats) // 2]
+            mad_dlon = sorted(abs(v - med_dlon) for v in s_dlons)[len(s_dlons) // 2]
+            tol_lat = max(0.05, 8.0 * 1.4826 * mad_lat)
+            tol_dlon = max(0.05, 8.0 * 1.4826 * mad_dlon)
+            trim_pairs = [
+                (la, dl)
+                for la, dl in zip(lats, wrapped_dlons)
+                if abs(la - med_lat) <= tol_lat and abs(dl - med_dlon) <= tol_dlon
+            ]
+            if len(trim_pairs) >= 4:
+                eff_lats = [p[0] for p in trim_pairs]
+                eff_dlons = [p[1] for p in trim_pairs]
+        min_lat, max_lat = min(eff_lats), max(eff_lats)
+        min_lon = mean_lon + min(eff_dlons)
+        max_lon = mean_lon + max(eff_dlons)
         lat_dist = calculate_haversine_meters(min_lat, mean_lon, max_lat, mean_lon)
         lon_dist = calculate_haversine_meters(min_lat, min_lon, min_lat, max_lon)
         span_m = math.sqrt(lat_dist * lat_dist + lon_dist * lon_dist)
         if len(alts) >= 2:
-            alt_span_m = max(alts) - min(alts)
+            eff_alts = alts
+            if len(alts) >= 10:
+                s_alts = sorted(alts)
+                med_alt = s_alts[len(s_alts) // 2]
+                mad_alt = sorted(abs(v - med_alt) for v in s_alts)[len(s_alts) // 2]
+                tol_alt = max(200.0, 8.0 * 1.4826 * mad_alt)
+                trim_alts = [a for a in alts if abs(a - med_alt) <= tol_alt]
+                if len(trim_alts) >= 4:
+                    eff_alts = trim_alts
+            alt_span_m = max(eff_alts) - min(eff_alts)
 
     relief_ratio = (alt_span_m / max(span_m, 1.0)) if span_m > 0 else 0.0
 

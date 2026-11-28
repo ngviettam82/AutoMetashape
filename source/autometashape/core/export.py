@@ -18,8 +18,8 @@ except ImportError:
 
 from autometashape.cluster.dual_share import extract_path_leaf_name
 from autometashape.core.crs_utils import (
-    crs_linear_unit_to_meters,
     crs_vertical_unit_to_meters,
+    is_compound_or_geoid_crs,
     is_linear_crs,
     is_local_or_engineering_crs,
 )
@@ -205,7 +205,13 @@ def _build_metric_ortho_projection(chunk):
             ):
                 continue
             lon, lat = float(ref.location.x), float(ref.location.y)
-            if (abs(lon) > 1e-4 or abs(lat) > 1e-4) and abs(lon) <= 180.0 and abs(lat) <= 90.0:
+            if (
+                math.isfinite(lon)
+                and math.isfinite(lat)
+                and (abs(lon) > 1e-4 or abs(lat) > 1e-4)
+                and abs(lon) <= 180.0
+                and abs(lat) <= 90.0
+            ):
                 lons.append(lon)
                 lats.append(lat)
         if not lons:
@@ -445,7 +451,6 @@ def _export_opened_document(
     save_project_changes: bool = False,
     bake_missing_texture: bool = False,
 ):
-
     from autometashape.cluster.hardware import compute_discrete_gpu_mask
 
     gpus = (
@@ -706,9 +711,11 @@ def _export_opened_document(
                 elif getattr(chunk, "model", None) is not None:
                     src_data = Metashape.DataSource.ModelData
                 dem_kwargs = {"source_data": src_data}
-                proj_dem = _build_metric_ortho_projection(chunk)
-                if proj_dem is not None:
-                    dem_kwargs["projection"] = proj_dem
+                chunk_crs = getattr(chunk, "crs", None)
+                if not is_compound_or_geoid_crs(chunk_crs):
+                    proj_dem = _build_metric_ortho_projection(chunk)
+                    if proj_dem is not None:
+                        dem_kwargs["projection"] = proj_dem
                 chunk.buildDem(**dem_kwargs)
                 if save_project_changes:
                     doc.save()
@@ -743,7 +750,7 @@ def _export_opened_document(
         eff_ortho_res = float(ortho_resolution) if ortho_resolution and ortho_resolution > 0 else 0.0
         proj_om = _build_metric_ortho_projection(chunk)
         proj_om_crs = getattr(proj_om, "crs", None) if proj_om is not None else getattr(chunk, "crs", None)
-        ortho_crs_is_metric = proj_om_crs is None or is_linear_crs(proj_om_crs)
+        ortho_crs_is_metric = proj_om_crs is not None and is_linear_crs(proj_om_crs)
         if not has_ortho:
             res_label = (
                 f"{eff_ortho_res * 100:.1f} cm/px" if (eff_ortho_res > 0 and ortho_crs_is_metric) else "native GSD"
@@ -783,7 +790,7 @@ def _export_opened_document(
                 or getattr(getattr(om_obj, "projection", None), "crs", None)
                 or getattr(chunk, "crs", None)
             )
-            om_is_metric = om_crs is None or is_linear_crs(om_crs)
+            om_is_metric = om_crs is not None and is_linear_crs(om_crs)
             res_label = f"{eff_ortho_res * 100:.1f} cm/px" if (eff_ortho_res > 0 and om_is_metric) else "native GSD"
             print(f"\n[Orthomosaic] Exporting GeoTIFF Orthomosaic ({res_label}) to: {ortho_out}...", flush=True)
             comp = Metashape.ImageCompression()
@@ -910,9 +917,11 @@ def _export_opened_document(
                 elif getattr(chunk, "model", None) is not None:
                     src_data = Metashape.DataSource.ModelData
                 dem_kwargs = {"source_data": src_data}
-                proj_dem = _build_metric_ortho_projection(chunk)
-                if proj_dem is not None:
-                    dem_kwargs["projection"] = proj_dem
+                chunk_crs = getattr(chunk, "crs", None)
+                if not is_compound_or_geoid_crs(chunk_crs):
+                    proj_dem = _build_metric_ortho_projection(chunk)
+                    if proj_dem is not None:
+                        dem_kwargs["projection"] = proj_dem
                 chunk.buildDem(**dem_kwargs)
                 if save_project_changes:
                     doc.save()
@@ -923,11 +932,10 @@ def _export_opened_document(
 
         if has_dem:
             try:
-                vert_unit_m = crs_vertical_unit_to_meters(getattr(chunk, "crs", None))
+                elev_crs = getattr(getattr(chunk, "elevation", None), "crs", None) or getattr(chunk, "crs", None)
+                vert_unit_m = crs_vertical_unit_to_meters(elev_crs)
                 interval_crs = (
-                    contour_interval / vert_unit_m
-                    if vert_unit_m > 0.0 and contour_interval > 0.0
-                    else contour_interval
+                    contour_interval / vert_unit_m if vert_unit_m > 0.0 and contour_interval > 0.0 else contour_interval
                 )
                 print(f"\n[Contours] Generating Topographic Contours (Interval: {contour_interval}m)...", flush=True)
                 chunk.buildContours(

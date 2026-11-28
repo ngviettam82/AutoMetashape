@@ -10,8 +10,10 @@ from __future__ import annotations
 import math
 import time
 from collections import defaultdict, deque
+from typing import Any
 
-from autometashape.core.crs_utils import is_linear_crs
+from autometashape.core.crs_utils import is_linear_crs, is_local_or_engineering_crs
+from autometashape.core.sim3_math import jacobi_eig_sym3
 
 try:
     import Metashape
@@ -63,7 +65,7 @@ def filter_image_quality(chunk, min_quality: float = 0.5) -> int:
 
         eff_min_quality = float(min_quality)
         below = [(q, c) for q, c in scored_enabled if q < eff_min_quality]
-        if len(scored_enabled) >= 6 and (len(below) / len(scored_enabled)) > 0.80:
+        if len(scored_enabled) >= 6 and (len(below) / len(scored_enabled)) > 0.30:
             sorted_q = sorted(q for q, _c in scored_enabled)
             med_q = sorted_q[len(sorted_q) // 2]
             eff_min_quality = min(eff_min_quality, max(0.15, med_q * 0.65))
@@ -76,18 +78,23 @@ def filter_image_quality(chunk, min_quality: float = 0.5) -> int:
             below = [(q, c) for q, c in scored_enabled if q < eff_min_quality]
         eff_cutoffs.append(eff_min_quality)
 
-        # Never disable cameras down to < 2 remaining per sensor group
+        # Cap non-severe blurry removal at <= 35% of sensor group while keeping severe (<0.15) removable;
+        # always retain at least 2 sharpest cameras per sensor group.
         max_disable = max(0, len(grp_cams) - 2)
-        if len(below) > max_disable and len(grp_cams) >= 2:
-            below.sort(key=lambda item: item[0])
-            to_disable = [c for _q, c in below[:max_disable]]
+        severe_below = sorted([(q, c) for q, c in below if q < 0.15], key=lambda item: item[0])
+        soft_below = sorted([(q, c) for q, c in below if q >= 0.15], key=lambda item: item[0])
+        max_soft_disable = max(1, int(0.35 * len(grp_cams))) if len(grp_cams) >= 3 else max_disable
+        selected_below = severe_below + soft_below[:max_soft_disable]
+        if len(selected_below) > max_disable and len(grp_cams) >= 2:
+            selected_below.sort(key=lambda item: item[0])
+            to_disable = [c for _q, c in selected_below[:max_disable]]
             print(
-                f"  [Quality Filter] Guard: clamping disable count from {len(below)} to {len(to_disable)} "
+                f"  [Quality Filter] Guard: clamping disable count from {len(selected_below)} to {len(to_disable)} "
                 f"to retain at least 2 sharpest cameras.",
                 flush=True,
             )
         else:
-            to_disable = [c for _q, c in below]
+            to_disable = [c for _q, c in selected_below]
 
         for cam in to_disable:
             cam.enabled = False
@@ -149,23 +156,25 @@ def solve_ray_convergence_irls(aligned_cams, iterations: int = 3, scale: float =
     target_center = None
 
     for _ in range(iterations):
-        M = Metashape.Matrix([[0.0] * 3, [0.0] * 3, [0.0] * 3])
-        V = Metashape.Vector([0.0, 0.0, 0.0])
+        m_acc = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        v_acc = [0.0, 0.0, 0.0]
 
         for c_pos, d in active_cams:
-            p00 = 1.0 - d.x * d.x
-            p01 = -d.x * d.y
-            p02 = -d.x * d.z
-            p10 = -d.y * d.x
-            p11 = 1.0 - d.y * d.y
-            p12 = -d.y * d.z
-            p20 = -d.z * d.x
-            p21 = -d.z * d.y
-            p22 = 1.0 - d.z * d.z
+            p_mat = [
+                [1.0 - d.x * d.x, -d.x * d.y, -d.x * d.z],
+                [-d.y * d.x, 1.0 - d.y * d.y, -d.y * d.z],
+                [-d.z * d.x, -d.z * d.y, 1.0 - d.z * d.z],
+            ]
+            cx, cy, cz = float(c_pos.x), float(c_pos.y), float(c_pos.z)
+            for r in range(3):
+                m_acc[r][0] += p_mat[r][0]
+                m_acc[r][1] += p_mat[r][1]
+                m_acc[r][2] += p_mat[r][2]
+                v_acc[r] += p_mat[r][0] * cx + p_mat[r][1] * cy + p_mat[r][2] * cz
 
-            P = Metashape.Matrix([[p00, p01, p02], [p10, p11, p12], [p20, p21, p22]])
-            M = M + P
-            V = V + P * c_pos
+        inv_n = 1.0 / float(len(active_cams))
+        M = Metashape.Matrix([[m_acc[r][c] * inv_n for c in range(3)] for r in range(3)])
+        V = Metashape.Vector([v_acc[0] * inv_n, v_acc[1] * inv_n, v_acc[2] * inv_n])
 
         try:
             if abs(M.det()) < 1e-4:
@@ -286,14 +295,16 @@ def auto_crop_to_main_structure(chunk, padding: float = 0.15) -> bool:
         print("  [Auto-Crop] No tie points available; preserving default region.", flush=True)
         return False
 
-    orig_region = chunk.region
-    orig_local_center = rot_t * orig_region.center
-    orig_mid_z = orig_local_center.z
-    orig_span_z = orig_region.size.z
+    # Sample tie points up to 50,000 for O(1) peak speed on mega-sites & compute 3D PCA when LOCAL/unreferenced
+    n_tp = len(pts) if hasattr(pts, "__len__") else 0
+    if n_tp > 50000 and hasattr(pts, "__getitem__"):
+        tp_step = max(1, n_tp // 50000)
+        pts_iter = (pts[idx] for idx in range(0, n_tp, tp_step))
+    else:
+        pts_iter = iter(pts)
 
-    local_x, local_y = [], []
-    valid_count = 0
-    for pt in pts:
+    world_pts: list[Any] = []
+    for pt in pts_iter:
         if not pt.valid:
             continue
         w = getattr(pt.coord, "w", 1.0)
@@ -303,46 +314,101 @@ def auto_crop_to_main_structure(chunk, padding: float = 0.15) -> bool:
         loc = rot_t * coord
         if math.hypot(loc.x - target_local.x, loc.y - target_local.y) > max_radius:
             continue
+        world_pts.append(coord)
 
-        local_x.append(loc.x)
-        local_y.append(loc.y)
-        valid_count += 1
-
-    if valid_count < 100:
+    if len(world_pts) < 100:
         print(
-            f"  [Auto-Crop] Insufficient structure tie points ({valid_count}); preserving default region.", flush=True
+            f"  [Auto-Crop] Insufficient structure tie points ({len(world_pts)}); preserving default region.",
+            flush=True,
         )
         return False
 
+    orig_region = chunk.region
+    eff_rot = rot
+    is_local_unreg = is_local_or_engineering_crs(getattr(chunk, "crs", None))
+    if is_local_unreg and len(world_pts) >= 20:
+        nw = len(world_pts)
+        mx = sum(p.x for p in world_pts) / nw
+        my = sum(p.y for p in world_pts) / nw
+        mz = sum(p.z for p in world_pts) / nw
+        cov = [[0.0, 0.0, 0.0] for _ in range(3)]
+        for p in world_pts:
+            vec = (p.x - mx, p.y - my, p.z - mz)
+            for r in range(3):
+                for c in range(3):
+                    cov[r][c] += vec[r] * vec[c]
+        for r in range(3):
+            for c in range(3):
+                cov[r][c] /= nw
+        _evals, evecs = jacobi_eig_sym3(cov)
+        # Ensure right-handed orthonormal frame
+        c0 = [evecs[r][0] for r in range(3)]
+        c1 = [evecs[r][1] for r in range(3)]
+        c2 = [
+            c0[1] * c1[2] - c0[2] * c1[1],
+            c0[2] * c1[0] - c0[0] * c1[2],
+            c0[0] * c1[1] - c0[1] * c1[0],
+        ]
+        eff_rot = Metashape.Matrix(
+            [
+                [c0[0], c1[0], c2[0]],
+                [c0[1], c1[1], c2[1]],
+                [c0[2], c1[2], c2[2]],
+            ]
+        )
+
+    eff_rot_t = eff_rot.t()
+    orig_local_center = eff_rot_t * orig_region.center
+    orig_mid_z = orig_local_center.z
+    orig_span_z = orig_region.size.z
+
+    local_x, local_y, local_z = [], [], []
+    for coord in world_pts:
+        loc = eff_rot_t * coord
+        local_x.append(loc.x)
+        local_y.append(loc.y)
+        local_z.append(loc.z)
+    valid_count = len(local_x)
+
     local_x.sort()
     local_y.sort()
+    local_z.sort()
 
     k_rb = 3.5 if outward_or_parallel else 3.0
     min_x, max_x = robust_bounds(local_x, k=k_rb)
     min_y, max_y = robust_bounds(local_y, k=k_rb)
+    min_z, max_z = robust_bounds(local_z, k=max(4.0, k_rb))
     if outward_or_parallel and cam_all:
-        cam_local = [rot_t * p for p in cam_all]
+        cam_local = [eff_rot_t * p for p in cam_all]
         cxs = [p.x for p in cam_local]
         cys = [p.y for p in cam_local]
+        czs = [p.z for p in cam_local]
         min_x = min(min_x, min(cxs))
         max_x = max(max_x, max(cxs))
         min_y = min(min_y, min(cys))
         max_y = max(max_y, max(cys))
+        min_z = min(min_z, min(czs))
+        max_z = max(max_z, max(czs))
 
     span_x = (max_x - min_x) * (1.0 + 2.0 * padding)
     span_y = (max_y - min_y) * (1.0 + 2.0 * padding)
+    if is_local_unreg:
+        span_z = max((max_z - min_z) * (1.0 + 2.0 * padding), 1e-3 / scale)
+        mid_z = (min_z + max_z) * 0.5
+    else:
+        orig_lo = orig_mid_z - 0.5 * orig_span_z
+        orig_hi = orig_mid_z + 0.5 * orig_span_z
+        fin_lo = min(orig_lo, min_z)
+        fin_hi = max(orig_hi, max_z)
+        span_z = max(orig_span_z, fin_hi - fin_lo)
+        mid_z = (fin_lo + fin_hi) * 0.5
 
-    mid_local = Metashape.Vector(
-        [
-            (min_x + max_x) * 0.5,
-            (min_y + max_y) * 0.5,
-            orig_mid_z,
-        ]
-    )
-    new_center = rot * mid_local
-    new_size = Metashape.Vector([span_x, span_y, orig_span_z])
+    mid_local = Metashape.Vector([(min_x + max_x) * 0.5, (min_y + max_y) * 0.5, mid_z])
+    new_center = eff_rot * mid_local
+    new_size = Metashape.Vector([span_x, span_y, span_z])
 
     region = chunk.region
+    region.rot = eff_rot
     region.center = new_center
     region.size = new_size
     chunk.region = region
@@ -353,9 +419,7 @@ def auto_crop_to_main_structure(chunk, padding: float = 0.15) -> bool:
         f"  Horizontal Size: ({span_x * scale:.2f}m x {span_y * scale:.2f}m) [Padding: {int(padding * 100)}%]",
         flush=True,
     )
-    print(
-        f"  Vertical Extent (Uncropped): {orig_span_z * scale:.2f}m (Z Center: {orig_mid_z * scale:.2f}m)", flush=True
-    )
+    print(f"  Vertical Extent: {span_z * scale:.2f}m (Z Center: {mid_z * scale:.2f}m)", flush=True)
     print(f"  Isolated Main Structure Tie Points: {valid_count:,} points", flush=True)
     return True
 
@@ -421,7 +485,7 @@ def auto_crop_camera_gps_square(chunk, padding: float = 0.05) -> bool:
                 if math.isfinite(best_d2):
                     nn_dists.append(math.sqrt(best_d2))
         med_nn = sorted(nn_dists)[len(nn_dists) // 2] if nn_dists else 100.0 / scale
-        conn_thresh = max(1000.0 / scale, 10.0 * med_nn)
+        conn_thresh = max(200.0 / scale, min(5000.0 / scale, 10.0 * med_nn))
         step_g = max(1e-3, conn_thresh)
         r2_g = conn_thresh * conn_thresh
         buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
@@ -450,7 +514,7 @@ def auto_crop_camera_gps_square(chunk, padding: float = 0.05) -> bool:
                                 q.append(v)
             comps.append(comp)
         min_keep = max(2, int(0.15 * n_cams))
-        keep_idxs = [i for c in comps if len(c) >= min_keep for i in c]
+        keep_idxs = [i for c in comps if (len(c) >= min_keep or len(c) >= 30) for i in c]
         if len(keep_idxs) < 2:
             keep_idxs = max(comps, key=len)
         inlier_xs = [xs[i] for i in keep_idxs]
@@ -496,20 +560,6 @@ def auto_crop_camera_gps_square(chunk, padding: float = 0.05) -> bool:
             if p.valid and abs(getattr(p.coord, "w", 1.0)) > 1e-12:
                 pts.append(p)
 
-    orig_size_x = None
-    orig_size_y = None
-    orig_local_center = None
-    try:
-        raw_sz = getattr(getattr(chunk, "region", None), "size", None)
-        if raw_sz is not None:
-            if isinstance(getattr(raw_sz, "x", None), (int, float)):
-                orig_size_x = float(raw_sz.x)
-            if isinstance(getattr(raw_sz, "y", None), (int, float)):
-                orig_size_y = float(raw_sz.y)
-        orig_local_center = rot_t * chunk.region.center
-    except Exception:
-        pass
-
     pt_locals: list = []
     if pts:
         for p in pts:
@@ -520,10 +570,10 @@ def auto_crop_camera_gps_square(chunk, padding: float = 0.05) -> bool:
         devs_pz = sorted([abs(z - med_pz) for z in pt_zs])
         mad_pz = devs_pz[len(devs_pz) // 2]
         sigma_pz = 1.4826 * mad_pz
-        p005 = pt_zs[max(0, int(0.005 * (len(pt_zs) - 1)))]
-        p995 = pt_zs[min(len(pt_zs) - 1, int(0.995 * (len(pt_zs) - 1)))]
-        z_floor = min(med_pz - max(4.0 * sigma_pz, 5.0 / scale), p005)
-        z_ceil = max(med_pz + max(4.0 * sigma_pz, 5.0 / scale), p995)
+        p001 = pt_zs[max(0, int(0.001 * (len(pt_zs) - 1)))]
+        p999 = pt_zs[min(len(pt_zs) - 1, int(0.999 * (len(pt_zs) - 1)))]
+        z_floor = min(med_pz - max(6.0 * sigma_pz, 5.0 / scale), p001)
+        z_ceil = max(med_pz + max(6.0 * sigma_pz, 5.0 / scale), p999)
         filtered_pt_zs = [z for z in pt_zs if z_floor <= z <= z_ceil] if sigma_pz > (1e-3 / scale) else pt_zs
         all_zs = inlier_zs + (filtered_pt_zs if filtered_pt_zs else pt_zs)
         zs_sorted = sorted(inlier_zs)
@@ -534,21 +584,49 @@ def auto_crop_camera_gps_square(chunk, padding: float = 0.05) -> bool:
         span_z = max(chunk.region.size.z, (max_z - min_z) * (1.0 + 2.0 * padding))
         mid_z = (min_z + max_z) * 0.5
     else:
-        # Preserve original vertical center & span when tie points are empty (e.g. post-ICP mergeChunks)
-        # so the bounding box never shifts up to drone flight altitude and slices off the ground/building.
-        orig_mid_z = None
-        orig_span_z = None
+        # Transform 8 corners of the original OBB when tie points are unavailable so XY/Z extents stay exact
+        orig_corners_local: list[Any] = []
         try:
-            raw_mid = (rot_t * chunk.region.center).z
-            raw_span = chunk.region.size.z
-            if isinstance(raw_mid, (int, float)) and isinstance(raw_span, (int, float)):
-                orig_mid_z = float(raw_mid)
-                orig_span_z = float(raw_span)
+            raw_ctr = getattr(chunk.region, "center", None)
+            raw_sz = getattr(chunk.region, "size", None)
+            if raw_ctr is not None and raw_sz is not None:
+                oc = rot_t * raw_ctr
+                sz_x = getattr(raw_sz, "x", None)
+                sz_y = getattr(raw_sz, "y", None)
+                sz_z = getattr(raw_sz, "z", None)
+                vals_chk = (
+                    getattr(oc, "x", None),
+                    getattr(oc, "y", None),
+                    getattr(oc, "z", None),
+                    sz_x,
+                    sz_y,
+                    sz_z,
+                )
+                if (
+                    all(
+                        isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                        for v in vals_chk
+                    )
+                    and float(sz_z) > 0.0
+                ):
+                    hx = float(sz_x) * 0.5
+                    hy = float(sz_y) * 0.5
+                    hz = float(sz_z) * 0.5
+                    for sx in (-1.0, 1.0):
+                        for sy in (-1.0, 1.0):
+                            for sz in (-1.0, 1.0):
+                                orig_corners_local.append(
+                                    Metashape.Vector(
+                                        [float(oc.x) + sx * hx, float(oc.y) + sy * hy, float(oc.z) + sz * hz]
+                                    )
+                                )
         except Exception:
-            pass
-        if orig_mid_z is not None and orig_span_z is not None and orig_span_z > 0.0:
-            orig_z_min = orig_mid_z - 0.5 * orig_span_z
-            orig_z_max = orig_mid_z + 0.5 * orig_span_z
+            orig_corners_local = []
+        if orig_corners_local:
+            orig_zs = [c.z for c in orig_corners_local]
+            orig_z_min, orig_z_max = min(orig_zs), max(orig_zs)
+            orig_mid_z = (orig_z_min + orig_z_max) * 0.5
+            orig_span_z = orig_z_max - orig_z_min
             all_zs = inlier_zs + [orig_z_min, orig_z_max]
             zs_sorted = sorted(inlier_zs)
             cam_z_75 = zs_sorted[min(len(zs_sorted) - 1, int(0.75 * (len(zs_sorted) - 1)))]
@@ -587,10 +665,15 @@ def auto_crop_camera_gps_square(chunk, padding: float = 0.05) -> bool:
         pt_rys = sorted([-v.x * sin_t + v.y * cos_t for v in pt_locals])
         idx_p1 = max(0, int(0.01 * (len(pt_rxs) - 1)))
         idx_p99 = min(len(pt_rxs) - 1, int(0.99 * (len(pt_rxs) - 1)))
-        exp_min_rx = min(exp_min_rx, pt_rxs[idx_p1])
-        exp_max_rx = max(exp_max_rx, pt_rxs[idx_p99])
-        exp_min_ry = min(exp_min_ry, pt_rys[idx_p1])
-        exp_max_ry = max(exp_max_ry, pt_rys[idx_p99])
+        max_xy_extend = max(span_x, span_y, 2.0 * flight_height, 30.0 / scale)
+        lim_min_rx = min(exp_min_rx, min_rx - max_xy_extend)
+        lim_max_rx = max(exp_max_rx, max_rx + max_xy_extend)
+        lim_min_ry = min(exp_min_ry, min_ry - max_xy_extend)
+        lim_max_ry = max(exp_max_ry, max_ry + max_xy_extend)
+        exp_min_rx = min(exp_min_rx, max(lim_min_rx, pt_rxs[idx_p1]))
+        exp_max_rx = max(exp_max_rx, min(lim_max_rx, pt_rxs[idx_p99]))
+        exp_min_ry = min(exp_min_ry, max(lim_min_ry, pt_rys[idx_p1]))
+        exp_max_ry = max(exp_max_ry, min(lim_max_ry, pt_rys[idx_p99]))
 
     side_x = max(exp_max_rx - exp_min_rx, min_side)
     side_y = max(exp_max_ry - exp_min_ry, min_side)
@@ -600,34 +683,18 @@ def auto_crop_camera_gps_square(chunk, padding: float = 0.05) -> bool:
     if not pts:
         raw_span_rx = exp_max_rx - exp_min_rx
         raw_span_ry = exp_max_ry - exp_min_ry
-        if (
-            raw_span_rx < (2.0 / scale)
-            and orig_size_x is not None
-            and math.isfinite(orig_size_x)
-            and orig_size_x > side_x
-        ):
-            side_x = orig_size_x
-            if orig_local_center is not None:
-                try:
-                    orig_rx = float(orig_local_center.x) * cos_t + float(orig_local_center.y) * sin_t
-                    if math.isfinite(orig_rx):
-                        mid_rx = orig_rx
-                except Exception:
-                    pass
-        if (
-            raw_span_ry < (2.0 / scale)
-            and orig_size_y is not None
-            and math.isfinite(orig_size_y)
-            and orig_size_y > side_y
-        ):
-            side_y = orig_size_y
-            if orig_local_center is not None:
-                try:
-                    orig_ry = -float(orig_local_center.x) * sin_t + float(orig_local_center.y) * cos_t
-                    if math.isfinite(orig_ry):
-                        mid_ry = orig_ry
-                except Exception:
-                    pass
+        corner_rxs = [c.x * cos_t + c.y * sin_t for c in orig_corners_local] if orig_corners_local else []
+        corner_rys = [-c.x * sin_t + c.y * cos_t for c in orig_corners_local] if orig_corners_local else []
+        if corner_rxs and raw_span_rx < (2.0 / scale):
+            c_min_rx, c_max_rx = min(corner_rxs), max(corner_rxs)
+            if (c_max_rx - c_min_rx) > side_x:
+                side_x = c_max_rx - c_min_rx
+                mid_rx = (c_min_rx + c_max_rx) * 0.5
+        if corner_rys and raw_span_ry < (2.0 / scale):
+            c_min_ry, c_max_ry = min(corner_rys), max(corner_rys)
+            if (c_max_ry - c_min_ry) > side_y:
+                side_y = c_max_ry - c_min_ry
+                mid_ry = (c_min_ry + c_max_ry) * 0.5
 
     mid_x = mid_rx * cos_t - mid_ry * sin_t
     mid_y = mid_rx * sin_t + mid_ry * cos_t
@@ -720,18 +787,46 @@ def execute_usgs_gradual_selection(
                     pass
 
     _lock_unstable_lens_params()
+    has_wide_model = any(
+        not getattr(s, "fixed", False)
+        and (
+            "fisheye" in str(getattr(s, "type", "") or "").lower()
+            or "spherical" in str(getattr(s, "type", "") or "").lower()
+            or "cylindrical" in str(getattr(s, "type", "") or "").lower()
+        )
+        for s in (getattr(chunk, "sensors", None) or [])
+    )
+
+    def _safe_quantile_cutoff(vals_raw: list[float], base_thresh: float) -> float | None:
+        if max_removal_ratio <= 0.0:
+            return None
+        vals = sorted(vals_raw)
+        if not vals:
+            return base_thresh
+        n_v = len(vals)
+        max_drop = int(n_v * max_removal_ratio)
+        if max_drop <= 0:
+            return None
+        lim_idx = min(n_v - 1, max(0, int(n_v * (1.0 - max_removal_ratio))))
+        lim = vals[lim_idx]
+        eff = max(base_thresh, lim) if base_thresh < lim else base_thresh
+        # Guard against tied values at `eff` wiping out more than max_removal_ratio
+        would_drop = sum(1 for v in vals if v >= eff)
+        if would_drop > max_drop:
+            # Find smallest strictly larger threshold whose drop count fits within budget
+            distinct_hi = sorted({v for v in vals if v > eff})
+            for cand in distinct_hi:
+                if sum(1 for v in vals if v >= cand) <= max_drop:
+                    return cand
+            return None
+        return eff
 
     # Pass 1: Reconstruction Uncertainty (RU <= 15.0)
     try:
         f.init(chunk, criterion=Metashape.TiePoints.Filter.ReconstructionUncertainty)
-        vals = sorted(f.values)
-        if vals:
-            lim_idx = min(len(vals) - 1, max(0, int(len(vals) * (1.0 - max_removal_ratio))))
-            lim = vals[lim_idx]
-            eff_ru = max(ru_thresh, lim) if ru_thresh < lim else ru_thresh
-        else:
-            eff_ru = ru_thresh
-        f.removePoints(eff_ru)
+        eff_ru = _safe_quantile_cutoff(list(f.values), ru_thresh)
+        if eff_ru is not None:
+            f.removePoints(eff_ru)
         chunk.optimizeCameras(
             fit_f=True,
             fit_cx=True,
@@ -747,7 +842,8 @@ def execute_usgs_gradual_selection(
             adaptive_fitting=bool(adaptive_fitting),
         )
         print(
-            f"  [Pass 1/4] Reconstruction Uncertainty (RU <= {eff_ru:.1f}): Pruned low-intersection rays; optimized (f, cx, cy).",
+            f"  [Pass 1/4] Reconstruction Uncertainty (RU <= {eff_ru if eff_ru is not None else ru_thresh:.1f}): "
+            "Pruned low-intersection rays; optimized (f, cx, cy).",
             flush=True,
         )
     except Exception as e:
@@ -756,14 +852,9 @@ def execute_usgs_gradual_selection(
     # Pass 2: Projection Accuracy (PA <= 3.0 px)
     try:
         f.init(chunk, criterion=Metashape.TiePoints.Filter.ProjectionAccuracy)
-        vals = sorted(f.values)
-        if vals:
-            lim_idx = min(len(vals) - 1, max(0, int(len(vals) * (1.0 - max_removal_ratio))))
-            lim = vals[lim_idx]
-            eff_pa = max(pa_thresh, lim) if pa_thresh < lim else pa_thresh
-        else:
-            eff_pa = pa_thresh
-        f.removePoints(eff_pa)
+        eff_pa = _safe_quantile_cutoff(list(f.values), pa_thresh)
+        if eff_pa is not None:
+            f.removePoints(eff_pa)
         chunk.optimizeCameras(
             fit_f=True,
             fit_cx=True,
@@ -773,13 +864,14 @@ def execute_usgs_gradual_selection(
             fit_k1=True,
             fit_k2=True,
             fit_k3=True,
-            fit_k4=False,
+            fit_k4=has_wide_model,
             fit_p1=True,
             fit_p2=True,
             adaptive_fitting=bool(adaptive_fitting),
         )
         print(
-            f"  [Pass 2/4] Projection Accuracy (PA <= {eff_pa:.2f} px): Pruned correlation ambiguity; optimized (f, cx, cy, k1..k3, p1, p2).",
+            f"  [Pass 2/4] Projection Accuracy (PA <= {eff_pa if eff_pa is not None else pa_thresh:.2f} px): "
+            "Pruned correlation ambiguity; optimized (f, cx, cy, k1..k3, p1, p2).",
             flush=True,
         )
     except Exception as e:
@@ -788,14 +880,9 @@ def execute_usgs_gradual_selection(
     # Pass 3: Reprojection Error (RE <= 0.50 px)
     try:
         f.init(chunk, criterion=Metashape.TiePoints.Filter.ReprojectionError)
-        vals = sorted(f.values)
-        if vals:
-            lim_idx = min(len(vals) - 1, max(0, int(len(vals) * (1.0 - max_removal_ratio))))
-            lim = vals[lim_idx]
-            eff_re = max(re_thresh, lim) if re_thresh < lim else re_thresh
-        else:
-            eff_re = re_thresh
-        f.removePoints(eff_re)
+        eff_re = _safe_quantile_cutoff(list(f.values), re_thresh)
+        if eff_re is not None:
+            f.removePoints(eff_re)
         _lock_unstable_lens_params()
         chunk.optimizeCameras(
             fit_f=True,
@@ -806,14 +893,15 @@ def execute_usgs_gradual_selection(
             fit_k1=True,
             fit_k2=True,
             fit_k3=True,
-            fit_k4=False,
+            fit_k4=has_wide_model,
             fit_p1=True,
             fit_p2=True,
             adaptive_fitting=bool(adaptive_fitting),
             tiepoint_covariance=True,
         )
         print(
-            f"  [Pass 3/4] Reprojection Error (RE <= {eff_re:.2f} px): Pruned residual outliers; optimized stable lens model (f, cx, cy, k1..k3, p1, p2; k4/b1/b2 locked).",
+            f"  [Pass 3/4] Reprojection Error (RE <= {eff_re if eff_re is not None else re_thresh:.2f} px): "
+            "Pruned residual outliers; optimized stable lens model (f, cx, cy, k1..k3, p1, p2; b1/b2 locked).",
             flush=True,
         )
     except Exception as e:
@@ -824,7 +912,7 @@ def execute_usgs_gradual_selection(
         before_p4 = sum(1 for p in chunk.tie_points.points if getattr(p, "valid", True))
         f.init(chunk, criterion=Metashape.TiePoints.Filter.ImageCount)
         removed_p4 = 0
-        if min_rays > 1:
+        if min_rays > 1 and max_removal_ratio > 0.0:
             vals_p4 = list(getattr(f, "values", []) or [])
             below_cnt = sum(1 for v in vals_p4 if v < min_rays)
             if below_cnt > 0 and vals_p4 and (below_cnt / len(vals_p4)) <= max_removal_ratio:
@@ -849,7 +937,7 @@ def execute_usgs_gradual_selection(
                 fit_k1=True,
                 fit_k2=True,
                 fit_k3=True,
-                fit_k4=False,
+                fit_k4=has_wide_model,
                 fit_p1=True,
                 fit_p2=True,
                 adaptive_fitting=bool(adaptive_fitting),

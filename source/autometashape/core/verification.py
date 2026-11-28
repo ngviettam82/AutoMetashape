@@ -19,6 +19,8 @@ import os
 import re
 import struct
 import sys
+import unicodedata
+import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -80,6 +82,84 @@ def _extract_mtl_map_kd_filename(line: str) -> str:
             i += 1
             skipped += 1
     return rest[matches[i].start() :].strip() if i < len(matches) else ""
+
+
+def _validate_texture_image(tex_path: str) -> Optional[str]:
+    """Validate linked texture image file header and non-zero pixel dimensions."""
+    ext = os.path.splitext(tex_path)[1].lower()
+    try:
+        with open(tex_path, "rb") as tf:
+            head = tf.read(32)
+    except Exception as exc:
+        return f"Failed to read referenced texture '{tex_path}': {exc}"
+
+    if ext == ".png" or head.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+            return f"Referenced PNG texture has invalid header/IHDR: {tex_path}"
+        w, h = struct.unpack(">II", head[16:24])
+        if w <= 0 or h <= 0:
+            return f"Referenced PNG texture has zero dimensions ({w}x{h}): {tex_path}"
+        return None
+
+    if ext in (".tif", ".tiff") or head[:4] in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+        hdr = inspect_geotiff_header(tex_path)
+        if not hdr.get("valid"):
+            return f"Referenced TIFF texture has invalid IFD0 ({hdr.get('error', 'unknown')}): {tex_path}"
+        if int(hdr.get("width") or 0) <= 0 or int(hdr.get("height") or 0) <= 0:
+            return f"Referenced TIFF texture has zero dimensions: {tex_path}"
+        return None
+
+    if ext in (".jpg", ".jpeg") or head[:3] == b"\xff\xd8\xff":
+        if head[:3] != b"\xff\xd8\xff":
+            return f"Referenced JPEG texture has invalid SOI header: {tex_path}"
+        try:
+            with open(tex_path, "rb") as jf:
+                jf.seek(2)
+                found_sof = False
+                for _ in range(512):
+                    b = jf.read(1)
+                    if b != b"\xff":
+                        break
+                    while b == b"\xff":
+                        b = jf.read(1)
+                    if not b:
+                        break
+                    marker = b[0]
+                    if marker in (0x00, 0xD9, 0xDA):
+                        break
+                    if marker in (0xD8, 0x01) or (0xD0 <= marker <= 0xD7):
+                        continue
+                    len_bytes = jf.read(2)
+                    if len(len_bytes) < 2:
+                        break
+                    seg_len = struct.unpack(">H", len_bytes)[0]
+                    if seg_len < 2:
+                        return f"Referenced JPEG texture has corrupt marker segment: {tex_path}"
+                    if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                        if seg_len < 8:
+                            return f"Referenced JPEG texture has corrupt SOF marker length ({seg_len}): {tex_path}"
+                        sof_body = jf.read(seg_len - 2)
+                        if len(sof_body) < seg_len - 2 or len(sof_body) < 6:
+                            return f"Referenced JPEG texture has truncated SOF frame header: {tex_path}"
+                        h, w = struct.unpack(">HH", sof_body[1:5])
+                        nf = sof_body[5]
+                        if w <= 0 or h <= 0:
+                            return f"Referenced JPEG texture has zero dimensions ({w}x{h}): {tex_path}"
+                        if nf < 1 or seg_len < 8 + 3 * nf:
+                            return (
+                                f"Referenced JPEG texture has corrupt SOF component table "
+                                f"(nf={nf}, len={seg_len}): {tex_path}"
+                            )
+                        found_sof = True
+                        break
+                    jf.seek(seg_len - 2, os.SEEK_CUR)
+            if not found_sof:
+                return f"Referenced JPEG texture missing valid SOF image frame header: {tex_path}"
+        except Exception as exc:
+            return f"Failed to parse referenced JPEG texture '{tex_path}': {exc}"
+        return None
+
+    return f"Referenced texture has unrecognized image format/header: {tex_path}"
 
 
 def verify_obj_model(obj_path: str, min_size_bytes: int = 1000) -> Tuple[bool, List[str]]:
@@ -190,6 +270,10 @@ def verify_obj_model(obj_path: str, min_size_bytes: int = 1000) -> Tuple[bool, L
                             errors.append(f"MTL references missing texture atlas file: {tex_path or tex_file}")
                         elif os.path.getsize(tex_path) < 1000:
                             errors.append(f"Referenced texture file is undersized/empty: {tex_path}")
+                        else:
+                            tex_err = _validate_texture_image(tex_path)
+                            if tex_err:
+                                errors.append(tex_err)
         except Exception as m_exc:
             errors.append(f"Failed to parse linked MTL material file '{mtl_path}': {m_exc}")
 
@@ -232,8 +316,215 @@ def verify_glb_model(glb_path: str, min_size_bytes: int = 1000) -> Tuple[bool, L
     return True, []
 
 
-def verify_geotiff(tif_path: str, min_size_bytes: int = 1000) -> Tuple[bool, List[str]]:
-    """Validates GeoTIFF (DEM, Orthomosaic) raster integrity and TIFF header magic."""
+_TIFF_TYPE_SIZES: Dict[int, int] = {
+    1: 1,
+    2: 1,
+    3: 2,
+    4: 4,
+    5: 8,
+    6: 1,
+    7: 1,
+    8: 2,
+    9: 4,
+    10: 8,
+    11: 4,
+    12: 8,
+    13: 4,
+    16: 8,
+    17: 8,
+    18: 8,
+}
+
+
+def _read_tiff_tag_numbers(
+    fh: Any,
+    endian: str,
+    bigtiff: bool,
+    field_type: int,
+    count: int,
+    raw_vo: bytes,
+    file_size: int,
+) -> List[float]:
+    """Decode numeric values from a Classic TIFF or BigTIFF IFD0 entry with bounds checking."""
+    elem_sz = _TIFF_TYPE_SIZES.get(field_type, 0)
+    if elem_sz <= 0 or count <= 0 or count > 4096:
+        return []
+    total_bytes = elem_sz * count
+    inline_limit = 8 if bigtiff else 4
+    if total_bytes <= inline_limit:
+        payload = raw_vo[:total_bytes]
+    else:
+        offset = struct.unpack(endian + ("Q" if bigtiff else "I"), raw_vo)[0]
+        min_off = 16 if bigtiff else 8
+        if offset < min_off or offset + total_bytes > file_size:
+            return []
+        fh.seek(offset)
+        payload = fh.read(total_bytes)
+        if len(payload) < total_bytes:
+            return []
+
+    fmt_map = {
+        1: "B",
+        3: "H",
+        4: "I",
+        6: "b",
+        8: "h",
+        9: "i",
+        11: "f",
+        12: "d",
+        13: "I",
+        16: "Q",
+        17: "q",
+        18: "Q",
+    }
+    if field_type in fmt_map:
+        return [float(v) for v in struct.unpack(endian + fmt_map[field_type] * count, payload)]
+    if field_type in (5, 10):
+        part_fmt = "I" if field_type == 5 else "i"
+        vals = struct.unpack(endian + (part_fmt * (2 * count)), payload)
+        out: List[float] = []
+        for idx in range(0, 2 * count, 2):
+            num, den = vals[idx], vals[idx + 1]
+            out.append(float(num) / float(den) if den else 0.0)
+        return out
+    return []
+
+
+def inspect_geotiff_header(tif_path: str) -> Dict[str, Any]:
+    """Inspect Classic TIFF / BigTIFF IFD0 tags (dimensions, pixel scale, GeoKey geographic model)."""
+    info: Dict[str, Any] = {
+        "valid": False,
+        "error": "",
+        "width": 0,
+        "height": 0,
+        "pixel_scale": None,
+        "is_geographic_crs": False,
+        "is_bigtiff": False,
+        "has_geotiff_spatial": False,
+    }
+    try:
+        file_size = os.path.getsize(tif_path)
+    except OSError as exc:
+        info["error"] = f"Failed to stat TIFF file: {exc}"
+        return info
+
+    try:
+        with open(tif_path, "rb") as f:
+            hdr8 = f.read(8)
+            if len(hdr8) < 8:
+                info["error"] = f"Truncated TIFF header ({len(hdr8)} bytes)"
+                return info
+            magic = hdr8[:4]
+            if magic in (b"II*\x00", b"MM\x00*"):
+                endian = "<" if magic.startswith(b"II") else ">"
+                bigtiff = False
+                ifd_offset = struct.unpack(endian + "I", hdr8[4:8])[0]
+            elif magic in (b"II+\x00", b"MM\x00+"):
+                endian = "<" if magic.startswith(b"II") else ">"
+                bigtiff = True
+                off_size, zero = struct.unpack(endian + "HH", hdr8[4:8])
+                if off_size != 8 or zero != 0:
+                    info["error"] = f"Invalid BigTIFF header offset_size={off_size}, zero={zero}"
+                    return info
+                ext_off = f.read(8)
+                if len(ext_off) < 8:
+                    info["error"] = "Truncated BigTIFF IFD0 offset"
+                    return info
+                ifd_offset = struct.unpack(endian + "Q", ext_off)[0]
+            else:
+                info["error"] = f"Invalid TIFF header magic: {magic!r}"
+                return info
+
+            info["is_bigtiff"] = bigtiff
+            min_hdr_len = 16 if bigtiff else 8
+            cnt_bytes = 8 if bigtiff else 2
+            if ifd_offset < min_hdr_len or ifd_offset + cnt_bytes > file_size:
+                info["error"] = f"Invalid/out-of-bounds TIFF IFD0 offset ({ifd_offset} vs size {file_size})"
+                return info
+
+            f.seek(ifd_offset)
+            num_entries = struct.unpack(endian + ("Q" if bigtiff else "H"), f.read(cnt_bytes))[0]
+            if num_entries <= 0 or num_entries > 4096:
+                info["error"] = f"Invalid TIFF IFD0 entry count: {num_entries}"
+                return info
+
+            entry_sz = 20 if bigtiff else 12
+            if ifd_offset + cnt_bytes + num_entries * entry_sz > file_size:
+                info["error"] = "Truncated TIFF IFD0 directory table"
+                return info
+
+            has_34735 = False
+            has_33550 = False
+            has_33922 = False
+            has_34264 = False
+            ifd_raw = f.read(num_entries * entry_sz)
+            for idx in range(num_entries):
+                off = idx * entry_sz
+                if bigtiff:
+                    tag, field_type, count = struct.unpack(endian + "HHQ", ifd_raw[off : off + 12])
+                    raw_vo = ifd_raw[off + 12 : off + 20]
+                else:
+                    tag, field_type, count = struct.unpack(endian + "HHI", ifd_raw[off : off + 8])
+                    raw_vo = ifd_raw[off + 8 : off + 12]
+
+                if tag == 34735 and count > 0:
+                    has_34735 = True
+                elif tag == 33550 and count > 0:
+                    has_33550 = True
+                elif tag == 33922 and count > 0:
+                    has_33922 = True
+                elif tag == 34264 and count > 0:
+                    has_34264 = True
+
+                if tag not in (256, 257, 33550, 34735):
+                    continue
+                vals = _read_tiff_tag_numbers(f, endian, bigtiff, field_type, count, raw_vo, file_size)
+                if not vals:
+                    continue
+                if tag == 256:
+                    info["width"] = int(vals[0])
+                elif tag == 257:
+                    info["height"] = int(vals[0])
+                elif tag == 33550 and len(vals) >= 2:
+                    sx = abs(float(vals[0]))
+                    sy = abs(float(vals[1]))
+                    sz = abs(float(vals[2])) if len(vals) >= 3 else 0.0
+                    if math.isfinite(sx) and math.isfinite(sy) and math.isfinite(sz):
+                        info["pixel_scale"] = (sx, sy, sz)
+                elif tag == 34735 and len(vals) >= 8:
+                    nkeys = int(vals[3])
+                    max_k = min(nkeys, (len(vals) - 4) // 4)
+                    for kidx in range(max_k):
+                        base = 4 + 4 * kidx
+                        key_id = int(vals[base])
+                        tiff_tag_loc = int(vals[base + 1])
+                        val_off = int(vals[base + 3])
+                        if key_id == 1024 and tiff_tag_loc == 0 and val_off == 2:
+                            info["is_geographic_crs"] = True
+
+            if info["width"] <= 0 or info["height"] <= 0:
+                info["error"] = (
+                    f"TIFF IFD0 missing positive dimensions (width={info['width']}, height={info['height']})"
+                )
+                return info
+
+            info["has_geotiff_spatial"] = bool(has_34735 and ((has_33550 and has_33922) or has_34264))
+            info["valid"] = True
+            return info
+    except Exception as exc:
+        info["error"] = f"Failed to inspect TIFF IFD0 header: {exc}"
+        return info
+
+
+def verify_geotiff(
+    tif_path: str,
+    min_size_bytes: int = 1000,
+    min_width: int = 1,
+    min_height: int = 1,
+    min_pixels: int = 1,
+    check_degree_scale: bool = False,
+) -> Tuple[bool, List[str]]:
+    """Validates GeoTIFF (DEM, Orthomosaic) raster integrity, TIFF IFD0 geometry, and CRS pixel scale."""
     if not os.path.isfile(tif_path):
         return False, [f"GeoTIFF file not found: {tif_path}"]
 
@@ -241,19 +532,22 @@ def verify_geotiff(tif_path: str, min_size_bytes: int = 1000) -> Tuple[bool, Lis
     if size < min_size_bytes:
         return False, [f"GeoTIFF file size ({size} bytes) is below minimum threshold ({min_size_bytes} bytes)"]
 
-    try:
-        with open(tif_path, "rb") as f:
-            magic = f.read(4)
-            valid_magics = [
-                b"II*\x00",  # Classic TIFF Little-Endian
-                b"MM\x00*",  # Classic TIFF Big-Endian
-                b"II+\x00",  # BigTIFF Little-Endian
-                b"MM\x00+",  # BigTIFF Big-Endian
-            ]
-            if magic not in valid_magics:
-                return False, [f"Invalid TIFF header magic: {magic!r}"]
-    except Exception as exc:
-        return False, [f"Failed to read TIFF header: {exc}"]
+    hdr = inspect_geotiff_header(tif_path)
+    if not hdr["valid"]:
+        return False, [hdr["error"] or f"Invalid GeoTIFF header: {tif_path}"]
+
+    width = int(hdr["width"])
+    height = int(hdr["height"])
+    if width < min_width or height < min_height or (width * height) < min_pixels:
+        return False, [
+            f"GeoTIFF dimensions ({width}x{height}) below minimum ({min_width}x{min_height}, {min_pixels} px): "
+            f"{tif_path}"
+        ]
+
+    if check_degree_scale and hdr.get("is_geographic_crs") and hdr.get("pixel_scale"):
+        sx, sy, _ = hdr["pixel_scale"]
+        if sx >= 0.01 or sy >= 0.01:
+            return False, [f"GeoTIFF geographic CRS has invalid degree pixel scale ({sx}, {sy} deg/px): {tif_path}"]
 
     return True, []
 
@@ -270,16 +564,39 @@ def verify_point_cloud(cloud_path: str, min_size_bytes: int = 256) -> Tuple[bool
     ext = os.path.splitext(cloud_path)[1].lower()
     try:
         with open(cloud_path, "rb") as f:
-            header = f.read(8)
+            header = f.read(375)
             if ext in (".las", ".laz"):
                 if header[:4] != b"LASF":
                     return False, [f"Invalid LAS/LAZ magic header: expected b'LASF', got {header[:4]!r}"]
+                if len(header) < 227:
+                    return False, [f"Truncated LAS/LAZ public header block ({len(header)} bytes < 227)"]
+                ver_maj, ver_min = struct.unpack("<BB", header[24:26])
+                hdr_size = struct.unpack("<H", header[94:96])[0]
+                if hdr_size < 227 or hdr_size > size:
+                    return False, [f"Invalid LAS/LAZ header size ({hdr_size} vs file size {size})"]
+                legacy_pts = struct.unpack("<I", header[107:111])[0]
+                ext_pts = 0
+                if (ver_maj > 1 or (ver_maj == 1 and ver_min >= 4)) and len(header) >= 255:
+                    ext_pts = struct.unpack("<Q", header[247:255])[0]
+                if max(legacy_pts, ext_pts) <= 0:
+                    return False, [f"LAS/LAZ point cloud declares 0 points: {cloud_path}"]
             elif ext == ".ply":
                 if not header.startswith(b"ply"):
                     return False, [f"Invalid PLY magic header: expected b'ply', got {header[:4]!r}"]
+                f.seek(0)
+                ply_head = f.read(16384)
+                end_match = re.search(rb"(?:\r\n|\n|\r)end_header(?:\r\n|\n|\r)", ply_head)
+                if end_match is None:
+                    return False, [f"Invalid PLY point cloud: missing 'end_header' marker in {cloud_path}"]
+                hdr_txt = ply_head[: end_match.start()].decode("utf-8", errors="ignore")
+                vert_match = re.search(r"(?mi)^\s*element\s+vertex\s+(\d+)\s*$", hdr_txt)
+                if vert_match is None or int(vert_match.group(1)) <= 0:
+                    return False, [f"PLY point cloud missing positive 'element vertex' count: {cloud_path}"]
+                if size <= end_match.end():
+                    return False, [f"PLY point cloud has empty vertex payload after end_header: {cloud_path}"]
             elif ext == ".e57":
-                if header != b"ASTM-E57":
-                    return False, [f"Invalid E57 magic header: expected b'ASTM-E57', got {header!r}"]
+                if not header.startswith(b"ASTM-E57"):
+                    return False, [f"Invalid E57 magic header: expected b'ASTM-E57', got {header[:8]!r}"]
             elif ext == ".xyz":
                 f.seek(0)
                 sample = f.read(16384)
@@ -336,7 +653,7 @@ def verify_pdf_report(pdf_path: str, min_size_bytes: int = 15000) -> Tuple[bool,
 
 
 def verify_psx_project(psx_path: str) -> Tuple[bool, List[str]]:
-    """Validate a Metashape .psx XML manifest and its companion .files/project.zip archive."""
+    """Validate a Metashape .psx XML manifest, project.zip, and referenced chunk/frame zips."""
     if not os.path.isfile(psx_path):
         return False, [f"PSX file not found: {psx_path}"]
     if os.path.getsize(psx_path) <= 0:
@@ -353,6 +670,21 @@ def verify_psx_project(psx_path: str) -> Tuple[bool, List[str]]:
     project_zip = os.path.join(files_dir, "project.zip")
     if not os.path.isfile(project_zip):
         return False, [f"Missing Metashape project archive: {project_zip}"]
+
+    files_real = os.path.realpath(files_dir)
+
+    def _safe_zip_member_path(base_real: str, rel_subpath: str) -> Optional[str]:
+        parts = [p for p in str(rel_subpath).replace("\\", "/").split("/") if p and p != "."]
+        if not parts or any(p == ".." for p in parts):
+            return None
+        cand = os.path.realpath(os.path.join(base_real, *parts))
+        try:
+            if os.path.commonpath([base_real, cand]) != base_real:
+                return None
+        except ValueError:
+            return None
+        return cand
+
     try:
         with zipfile.ZipFile(project_zip, "r") as zf:
             bad = zf.testzip()
@@ -360,8 +692,43 @@ def verify_psx_project(psx_path: str) -> Tuple[bool, List[str]]:
                 return False, [f"Corrupt ZIP entry '{bad}' in {project_zip}"]
             if "doc.xml" not in zf.namelist():
                 return False, [f"Missing doc.xml inside {project_zip}"]
+            doc_xml_bytes = zf.read("doc.xml")
     except Exception as exc:
         return False, [f"Failed to read project.zip '{project_zip}': {exc}"]
+
+    try:
+        root_elem = ET.fromstring(doc_xml_bytes)
+    except Exception as exc:
+        return False, [f"Corrupt doc.xml XML inside {project_zip}: {exc}"]
+
+    for ch_node in root_elem.findall(".//chunk[@path]"):
+        ch_rel = str(ch_node.attrib.get("path", "")).strip()
+        if not ch_rel:
+            continue
+        ch_zip = _safe_zip_member_path(files_real, ch_rel)
+        if not ch_zip or not os.path.isfile(ch_zip):
+            return False, [f"Missing Metashape chunk archive '{ch_rel}' referenced by {project_zip}"]
+        try:
+            with zipfile.ZipFile(ch_zip, "r") as czf:
+                c_bad = czf.testzip()
+                if c_bad is not None:
+                    return False, [f"Corrupt ZIP entry '{c_bad}' in chunk archive {ch_zip}"]
+                if "doc.xml" in czf.namelist():
+                    chunk_xml_root = ET.fromstring(czf.read("doc.xml"))
+                    ch_dir_real = os.path.realpath(os.path.dirname(ch_zip))
+                    for fr_node in chunk_xml_root.findall(".//frame[@path]"):
+                        fr_rel = str(fr_node.attrib.get("path", "")).strip()
+                        if not fr_rel:
+                            continue
+                        fr_zip = _safe_zip_member_path(ch_dir_real, fr_rel)
+                        if not fr_zip or not os.path.isfile(fr_zip):
+                            return False, [f"Missing Metashape frame archive '{fr_rel}' referenced by chunk {ch_zip}"]
+                        with zipfile.ZipFile(fr_zip, "r") as fzf:
+                            f_bad = fzf.testzip()
+                            if f_bad is not None:
+                                return False, [f"Corrupt ZIP entry '{f_bad}' in frame archive {fr_zip}"]
+        except Exception as exc:
+            return False, [f"Corrupt Metashape chunk/frame archive '{ch_zip}': {exc}"]
 
     return True, []
 
@@ -403,19 +770,20 @@ def verify_project_deliverables(
             return None
         if not project_name:
             return candidates[0]
-        pref = project_name.lower()
+        pref = unicodedata.normalize("NFC", project_name).lower()
 
         def _rank(fname: str) -> tuple[int, str]:
-            stem = os.path.splitext(fname)[0].lower()
+            norm_fname = unicodedata.normalize("NFC", fname).lower()
+            stem = os.path.splitext(norm_fname)[0]
             if stem == pref:
-                return (0, fname.lower())
-            if fname.lower().startswith(pref + "_"):
-                return (1, fname.lower())
-            if fname.lower().startswith(pref + "-"):
-                return (2, fname.lower())
+                return (0, norm_fname)
+            if norm_fname.startswith(pref + "_"):
+                return (1, norm_fname)
+            if norm_fname.startswith(pref + "-"):
+                return (2, norm_fname)
             if stem in _GENERIC_ASSET_STEMS:
-                return (3, fname.lower())
-            return (99, fname.lower())
+                return (3, norm_fname)
+            return (99, norm_fname)
 
         ranked = sorted((c for c in candidates if _rank(c)[0] < 99), key=_rank)
         return ranked[0] if ranked else None
@@ -493,7 +861,7 @@ def verify_project_deliverables(
     target_dem = _prefer_project_match(dem_files)
     if target_dem:
         dem_full = os.path.join(deliverables_dir, target_dem)
-        ok, errs = verify_geotiff(dem_full)
+        ok, errs = verify_geotiff(dem_full, min_width=32, min_height=32, min_pixels=1024)
         assets_checked["dem"] = {
             "filename": target_dem,
             "path": dem_full,
@@ -509,7 +877,7 @@ def verify_project_deliverables(
     target_ortho = _prefer_project_match(ortho_files)
     if target_ortho:
         ortho_full = os.path.join(deliverables_dir, target_ortho)
-        ok, errs = verify_geotiff(ortho_full)
+        ok, errs = verify_geotiff(ortho_full, min_width=512, min_height=512, min_pixels=262144, check_degree_scale=True)
         assets_checked["ortho"] = {
             "filename": target_ortho,
             "path": ortho_full,

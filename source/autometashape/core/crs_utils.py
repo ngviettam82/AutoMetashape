@@ -76,10 +76,30 @@ _STRIP_NESTED_CRS_KEYWORDS = (
     "TARGETCRS",
     "ABRIDGEDTRANSFORMATION",
     "DERIVINGCONVERSION",
+    "CONVERSION",
+    "METHOD",
     "USAGE",
     "EXTENT",
     "VERTICALEXTENT",
     "BBOX",
+)
+
+_CLASSIFY_STRIP_KEYWORDS = (
+    "TARGETCRS",
+    "ABRIDGEDTRANSFORMATION",
+    "DERIVINGCONVERSION",
+    "CONVERSION",
+    "METHOD",
+    "COORDINATEOPERATION",
+    "USAGE",
+    "EXTENT",
+    "VERTICALEXTENT",
+    "BBOX",
+)
+
+_VERT_AXIS_RE = re.compile(
+    r'\bAXIS\s*\[\s*"[^"]*(?:height|elevation|up)[^"]*"|\bAXIS\s*\[\s*"[^"]*"\s*,\s*(?:up|down)\b',
+    re.IGNORECASE,
 )
 
 _VERT_CRS_KEYWORDS = ("VERT_CS", "VERTCRS", "VERTICALCRS")
@@ -97,7 +117,7 @@ _GEOID_CRS_MARKERS = (
 )
 
 _UNIT_BLOCK_RE = re.compile(
-    r'(?:LENGTHUNIT|UNIT)\s*\[\s*"([^"]+)"\s*(?:,\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))?',
+    r'\b(?:LENGTHUNIT|UNIT)\s*\[\s*"([^"]+)"\s*(?:,\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))?',
     re.IGNORECASE,
 )
 
@@ -190,24 +210,35 @@ def classify_crs(crs: Any) -> str:
     if crs is None:
         return "local"
     wkt = _crs_wkt_upper(crs)
+    stripped_upper = _strip_wkt_blocks(wkt, _CLASSIFY_STRIP_KEYWORDS) if wkt else ""
     name = _crs_name_upper(crs)
     if (
-        "LOCAL_CS" in wkt
-        or "ENGCRS" in wkt
-        or "ENGINEERINGCRS" in wkt
+        "LOCAL_CS" in stripped_upper
+        or "ENGCRS" in stripped_upper
+        or "ENGINEERINGCRS" in stripped_upper
         or "LOCAL COORDINATES" in name
     ):
         return "local"
     raw_projcs = getattr(crs, "projcs", None)
     has_projcs = bool(raw_projcs) and not hasattr(raw_projcs, "assert_called")
-    if has_projcs or "PROJCS" in wkt or "PROJCRS" in wkt:
+    if has_projcs or "PROJCS" in stripped_upper or "PROJCRS" in stripped_upper:
         return "projected"
-    if "GEOCCS" in wkt or "GEOCENTRIC" in wkt or "GEOCENTRIC" in name:
+    is_wkt_geocentric = bool(re.search(r"\bGEOCCS\s*\[", stripped_upper)) or (
+        ("GEODCRS" in stripped_upper or "GEOGCRS" in stripped_upper)
+        and bool(re.search(r'\bCS\s*\[\s*"?CARTESIAN"?\s*,\s*3\b', stripped_upper))
+    )
+    has_non_geocentric_wkt = (
+        "GEOGCS" in stripped_upper
+        or "GEOGCRS" in stripped_upper
+        or "PROJCS" in stripped_upper
+        or "PROJCRS" in stripped_upper
+    )
+    if is_wkt_geocentric or ("GEOCENTRIC" in name and not has_non_geocentric_wkt):
         return "geocentric"
+    if "GEOGCS" in stripped_upper or "GEOGCRS" in stripped_upper or "GEODCRS" in stripped_upper:
+        return "geographic"
     if "LOCAL" in name or "ENGINEERING" in name:
         return "local"
-    if "GEOGCS" in wkt or "GEOGCRS" in wkt or "GEODCRS" in wkt:
-        return "geographic"
     return "geographic"
 
 
@@ -255,11 +286,36 @@ def crs_vertical_unit_to_meters(crs: Any) -> float:
         return 1.0
     wkt_raw = getattr(crs, "wkt", None)
     if isinstance(wkt_raw, str) and wkt_raw.strip():
-        vert_wkt = _extract_wkt_blocks(wkt_raw, _VERT_CRS_KEYWORDS)
+        crs_src = (
+            _extract_wkt_blocks(wkt_raw, ("SOURCECRS",))
+            if re.match(r"^\s*BOUNDCRS\s*\[", wkt_raw, re.IGNORECASE)
+            else wkt_raw
+        )
+        vert_wkt = _extract_wkt_blocks(crs_src, _VERT_CRS_KEYWORDS)
         if vert_wkt:
-            parsed = _parse_unit_matches(list(_UNIT_BLOCK_RE.finditer(vert_wkt)))
+            vert_clean = _strip_wkt_blocks(
+                vert_wkt,
+                ("USAGE", "EXTENT", "VERTICALEXTENT", "BBOX", "CONVERSION", "METHOD"),
+            )
+            matches = list(_UNIT_BLOCK_RE.finditer(vert_clean))
+            if not matches:
+                matches = list(_UNIT_BLOCK_RE.finditer(vert_wkt))
+            parsed = _parse_unit_matches(matches)
             if parsed is not None:
                 return parsed
+        stripped_axis = _strip_wkt_blocks(crs_src, _STRIP_NESTED_CRS_KEYWORDS)
+        if not re.sub(r"\bSOURCECRS\s*\[\s*\]", "", stripped_axis, flags=re.IGNORECASE).strip():
+            stripped_axis = _strip_wkt_blocks(
+                crs_src,
+                ("USAGE", "EXTENT", "VERTICALEXTENT", "BBOX", "CONVERSION", "METHOD"),
+            )
+        if stripped_axis:
+            for s_idx, e_idx in _scan_wkt_blocks(stripped_axis, ("AXIS",)):
+                block = stripped_axis[s_idx:e_idx]
+                if _VERT_AXIS_RE.search(block):
+                    parsed_ax = _parse_unit_matches(list(_UNIT_BLOCK_RE.finditer(block)))
+                    if parsed_ax is not None:
+                        return parsed_ax
     kind = classify_crs(crs)
     if kind in ("projected", "local"):
         return crs_linear_unit_to_meters(crs)
@@ -291,10 +347,141 @@ def compute_metric_epsg(lon: float, lat: float) -> int:
         return 32661
     if lat < -80.0:
         return 32761
-    clamped_lon = max(-180.0, min(180.0, float(lon)))
-    zone = 60 if clamped_lon >= 180.0 else int(math.floor((clamped_lon + 180.0) / 6.0)) + 1
+    lon_f = float(lon)
+    if lon_f > 180.0 or lon_f < -180.0:
+        lon_f = ((lon_f + 180.0) % 360.0) - 180.0
+    zone = 60 if lon_f >= 180.0 else int(math.floor((lon_f + 180.0) / 6.0)) + 1
     zone = max(1, min(zone, 60))
     return 32600 + zone if lat >= 0.0 else 32700 + zone
+
+
+def _median_scalar(vals: list[float]) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    m = len(s) // 2
+    return s[m] if (len(s) % 2 == 1) else 0.5 * (s[m - 1] + s[m])
+
+
+def _ecef_enu_basis(
+    ref_xyz: tuple[float, float, float],
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]] | None:
+    rx, ry, rz = ref_xyz
+    r = math.sqrt(rx * rx + ry * ry + rz * rz)
+    if r <= 1000.0:
+        return None
+    ux, uy, uz = rx / r, ry / r, rz / r
+    h = math.hypot(rx, ry)
+    if h > 1e-6:
+        ex, ey, ez = -ry / h, rx / h, 0.0
+    else:
+        ex, ey, ez = 0.0, 1.0, 0.0
+    # North = Up x East
+    nx = uy * ez - uz * ey
+    ny = uz * ex - ux * ez
+    nz = ux * ey - uy * ex
+    return (ex, ey, ez), (nx, ny, nz), (ux, uy, uz)
+
+
+def project_pts_to_local_enu_m(
+    crs: Any,
+    pts_xyz: list[tuple[float, float, float]],
+) -> tuple[dict[str, Any], list[tuple[float, float, float]]]:
+    """Project coordinates in ``crs`` into local tangent ``(East, North, Up)`` meters."""
+    if not pts_xyz:
+        return {}, []
+    kind = classify_crs(crs)
+    if kind == "geocentric":
+        mx = _median_scalar([p[0] for p in pts_xyz])
+        my = _median_scalar([p[1] for p in pts_xyz])
+        mz = _median_scalar([p[2] for p in pts_xyz])
+        basis = _ecef_enu_basis((mx, my, mz))
+        if basis is None:
+            return {"kind": "geocentric", "ref": (mx, my, mz), "basis": None}, [
+                (p[0] - mx, p[1] - my, p[2] - mz) for p in pts_xyz
+            ]
+        e_hat, n_hat, u_hat = basis
+        out = []
+        for x, y, z in pts_xyz:
+            dx, dy, dz = x - mx, y - my, z - mz
+            out.append(
+                (
+                    dx * e_hat[0] + dy * e_hat[1] + dz * e_hat[2],
+                    dx * n_hat[0] + dy * n_hat[1] + dz * n_hat[2],
+                    dx * u_hat[0] + dy * u_hat[1] + dz * u_hat[2],
+                )
+            )
+        return {"kind": "geocentric", "ref": (mx, my, mz), "basis": basis}, out
+
+    if kind in ("projected", "local"):
+        h_scale = crs_linear_unit_to_meters(crs) if crs is not None else 1.0
+        v_scale = crs_vertical_unit_to_meters(crs) if crs is not None else 1.0
+        rx = _median_scalar([p[0] for p in pts_xyz])
+        ry = _median_scalar([p[1] for p in pts_xyz])
+        rz = _median_scalar([p[2] for p in pts_xyz])
+        return {"kind": kind, "ref": (rx, ry, rz), "h_scale": h_scale, "v_scale": v_scale}, [
+            ((p[0] - rx) * h_scale, (p[1] - ry) * h_scale, (p[2] - rz) * v_scale) for p in pts_xyz
+        ]
+
+    v_scale = crs_vertical_unit_to_meters(crs) if crs is not None else 1.0
+    ref_lon_deg = math.degrees(
+        math.atan2(
+            sum(math.sin(math.radians(p[0])) for p in pts_xyz),
+            sum(math.cos(math.radians(p[0])) for p in pts_xyz),
+        )
+    )
+    wrapped = [((p[0] - ref_lon_deg + 180.0) % 360.0) - 180.0 for p in pts_xyz]
+    rx = ((ref_lon_deg + _median_scalar(wrapped) + 180.0) % 360.0) - 180.0
+    ry = _median_scalar([p[1] for p in pts_xyz])
+    rz = _median_scalar([p[2] for p in pts_xyz])
+    cos_lat = max(1e-3, math.cos(math.radians(ry)))
+    out_geo = [
+        (
+            (((p[0] - rx + 180.0) % 360.0) - 180.0) * 111320.0 * cos_lat,
+            (p[1] - ry) * 111320.0,
+            (p[2] - rz) * v_scale,
+        )
+        for p in pts_xyz
+    ]
+    return {"kind": "geographic", "ref": (rx, ry, rz), "cos_lat": cos_lat, "v_scale": v_scale}, out_geo
+
+
+def delta_to_local_enu_m(
+    crs: Any,
+    est_xyz: tuple[float, float, float],
+    ref_xyz: tuple[float, float, float],
+) -> tuple[float, float, float] | None:
+    """Convert ``est_xyz - ref_xyz`` in ``crs`` into local ``(dE_m, dN_m, dU_m)`` meters."""
+    if not all(math.isfinite(v) for v in (*est_xyz, *ref_xyz)):
+        return None
+    ex, ey, ez = est_xyz
+    rx, ry, rz = ref_xyz
+    kind = classify_crs(crs)
+    if kind == "geocentric":
+        dx, dy, dz = ex - rx, ey - ry, ez - rz
+        basis = _ecef_enu_basis(ref_xyz)
+        if basis is None:
+            return (dx, dy, dz)
+        e_hat, n_hat, u_hat = basis
+        return (
+            dx * e_hat[0] + dy * e_hat[1] + dz * e_hat[2],
+            dx * n_hat[0] + dy * n_hat[1] + dz * n_hat[2],
+            dx * u_hat[0] + dy * u_hat[1] + dz * u_hat[2],
+        )
+    if kind in ("projected", "local"):
+        h_scale = crs_linear_unit_to_meters(crs) if crs is not None else 1.0
+        v_scale = crs_vertical_unit_to_meters(crs) if crs is not None else 1.0
+        return ((ex - rx) * h_scale, (ey - ry) * h_scale, (ez - rz) * v_scale)
+
+    v_scale = crs_vertical_unit_to_meters(crs) if crs is not None else 1.0
+    cos_lat = max(1e-3, math.cos(math.radians(ry)))
+    dlon = ((ex - rx + 180.0) % 360.0) - 180.0
+    de = dlon * 111320.0 * cos_lat
+    dn = (ey - ry) * 111320.0
+    du = (ez - rz) * v_scale
+    if not (math.isfinite(de) and math.isfinite(dn) and math.isfinite(du)):
+        return None
+    return (de, dn, du)
 
 
 def transform_wgs84_location_to_crs(
@@ -315,8 +502,14 @@ def transform_wgs84_location_to_crs(
         return None
 
     wkt_upper = _crs_wkt_upper(target_crs)
-    if classify_crs(target_crs) == "geographic" and not is_compound_or_geoid_crs(target_crs):
-        if "4326" in wkt_upper or "WGS 84" in wkt_upper or "WGS_1984" in wkt_upper or not wkt_upper:
+    if (
+        "BOUNDCRS" not in wkt_upper
+        and classify_crs(target_crs) == "geographic"
+        and not is_compound_or_geoid_crs(target_crs)
+        and abs(crs_vertical_unit_to_meters(target_crs) - 1.0) <= 1e-9
+    ):
+        stripped_wkt = _strip_wkt_blocks(wkt_upper, _CLASSIFY_STRIP_KEYWORDS)
+        if "4326" in stripped_wkt or "WGS 84" in stripped_wkt or "WGS_1984" in stripped_wkt or not wkt_upper:
             return (x_in, y_in, z_in)
 
     ms = metashape_mod
