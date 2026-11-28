@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,36 @@ from autometashape.core.verification import (
     verify_point_cloud,
     verify_project_deliverables,
 )
+
+
+def _minimal_tiff(width: int = 512, height: int = 512, big_endian: bool = False, min_len: int = 1500) -> bytes:
+    """Construct minimal valid Classic TIFF bytes with IFD0 ImageWidth & ImageLength tags."""
+    end = ">" if big_endian else "<"
+    magic = b"MM\x00*" if big_endian else b"II*\x00"
+    ifd = struct.pack(end + "H", 2)
+    ifd += struct.pack(end + "HHII", 256, 4, 1, width)
+    ifd += struct.pack(end + "HHII", 257, 4, 1, height)
+    ifd += struct.pack(end + "I", 0)
+    raw = magic + struct.pack(end + "I", 8) + ifd
+    return raw + (b"\x00" * max(0, min_len - len(raw)))
+
+
+def _minimal_png(width: int = 64, height: int = 64, min_len: int = 1500) -> bytes:
+    """Construct minimal PNG header bytes with valid IHDR dimensions."""
+    ihdr = struct.pack(">I4sIIBBBBB", 13, b"IHDR", width, height, 8, 2, 0, 0, 0) + b"\x00\x00\x00\x00"
+    raw = b"\x89PNG\r\n\x1a\n" + ihdr
+    return raw + (b"\x00" * max(0, min_len - len(raw)))
+
+
+def _minimal_las(point_count: int = 100, total_len: int = 60000) -> bytes:
+    """Construct minimal valid LAS 1.2 public header declaring ``point_count`` points."""
+    hdr = bytearray(227)
+    hdr[0:4] = b"LASF"
+    hdr[24] = 1
+    hdr[25] = 2
+    struct.pack_into("<H", hdr, 94, 227)
+    struct.pack_into("<I", hdr, 107, point_count)
+    return bytes(hdr) + (b"\x00" * max(0, total_len - len(hdr)))
 
 
 class TestDeliverableVerification(unittest.TestCase):
@@ -42,9 +73,9 @@ class TestDeliverableVerification(unittest.TestCase):
         mtl_path = os.path.join(self.test_dir, "model.mtl")
         tex_path = os.path.join(self.test_dir, "texture.png")
 
-        # Create dummy texture
+        # Create valid PNG texture header
         with open(tex_path, "wb") as f:
-            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 1500)
+            f.write(_minimal_png(64, 64, 1500))
 
         # Create dummy MTL referencing texture
         with open(mtl_path, "w", encoding="utf-8") as f:
@@ -115,9 +146,9 @@ class TestDeliverableVerification(unittest.TestCase):
         corrupt_tif = os.path.join(self.test_dir, "corrupt.tif")
 
         with open(valid_le, "wb") as f:
-            f.write(b"II*\x00" + b"\x00" * 1500)
+            f.write(_minimal_tiff(512, 512, big_endian=False, min_len=1500))
         with open(valid_be, "wb") as f:
-            f.write(b"MM\x00*" + b"\x00" * 1500)
+            f.write(_minimal_tiff(512, 512, big_endian=True, min_len=1500))
         with open(corrupt_tif, "wb") as f:
             f.write(b"BAD0" + b"\x00" * 1500)
 
@@ -132,9 +163,13 @@ class TestDeliverableVerification(unittest.TestCase):
         corrupt_laz = os.path.join(self.test_dir, "corrupt.laz")
 
         with open(valid_laz, "wb") as f:
-            f.write(b"LASF" + b"\x00" * 60000)
+            f.write(_minimal_las(100, 60000))
         with open(valid_ply, "wb") as f:
-            f.write(b"ply\nformat ascii 1.0\n" + b"\x00" * 60000)
+            ply_hdr = (
+                b"ply\nformat ascii 1.0\nelement vertex 10\n"
+                b"property float x\nproperty float y\nproperty float z\nend_header\n"
+            )
+            f.write(ply_hdr + b"0 0 0\n" * 10 + b"\n" * 60000)
         with open(corrupt_laz, "wb") as f:
             f.write(b"NOTL" + b"\x00" * 60000)
 
@@ -165,13 +200,13 @@ class TestDeliverableVerification(unittest.TestCase):
             f.write(struct.pack("<4sII", b"glTF", 2, 12 + len(glb_body)) + glb_body)
 
         with open(os.path.join(self.test_dir, "Survey_0167_dem.tif"), "wb") as f:
-            f.write(b"II*\x00" + b"\x00" * 2000)
+            f.write(_minimal_tiff(64, 64, min_len=2000))
 
         with open(os.path.join(self.test_dir, "Survey_0167_ortho.tif"), "wb") as f:
-            f.write(b"II*\x00" + b"\x00" * 2000)
+            f.write(_minimal_tiff(512, 512, min_len=2000))
 
         with open(os.path.join(self.test_dir, "Survey_0167.laz"), "wb") as f:
-            f.write(b"LASF" + b"\x00" * 60000)
+            f.write(_minimal_las(100, 60000))
 
         with open(os.path.join(self.test_dir, "Survey_0167_report.pdf"), "wb") as f:
             f.write(b"%PDF-1.4\n" + b"\x00" * 20000 + b"\n%%EOF\n")

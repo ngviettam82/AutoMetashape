@@ -67,9 +67,7 @@ class TestWaveCPipelineHardening(unittest.TestCase):
             self.assertEqual(names, ["IMG_0001.JPG", "IMG_0002.DNG"])
 
             with redirect_stdout(io.StringIO()):
-                groups_with_raw = telemetry_mod.discover_image_subfolder_groups(
-                    tmpdir, deduplicate_raw_pairs=False
-                )
+                groups_with_raw = telemetry_mod.discover_image_subfolder_groups(tmpdir, deduplicate_raw_pairs=False)
             names_raw = [os.path.basename(p) for p in groups_with_raw["Mission_A"]]
             self.assertEqual(names_raw, ["IMG_0001.DNG", "IMG_0001.JPG", "IMG_0002.DNG"])
 
@@ -816,11 +814,7 @@ class TestWaveCPipelineHardening(unittest.TestCase):
         self.assertTrue(export_mod._is_local_or_unreferenced_crs(_WktCrs('ENGCRS["Local"]')))
 
         us_ft_factor = 0.3048006096012192
-        us_ft_wkt = (
-            'PROJCS["NAD83 / Texas Central (ftUS)",'
-            'GEOGCS["NAD83"],'
-            'UNIT["US survey foot",0.3048006096012192]]'
-        )
+        us_ft_wkt = 'PROJCS["NAD83 / Texas Central (ftUS)",GEOGCS["NAD83"],UNIT["US survey foot",0.3048006096012192]]'
         expected_ft_res = 0.05 / us_ft_factor
 
         # 2. export.py point cloud UTC CRS + feet ortho_resolution scaling

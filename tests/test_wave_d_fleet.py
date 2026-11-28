@@ -434,6 +434,7 @@ class TestWaveDFleetHardening(unittest.TestCase):
                 if bid == 11
                 else {"batch_id": bid, "state": "inprogress", "error_count": 0}
             )
+
             class _FakeDoc:
                 def save(self, path):
                     os.makedirs(os.path.dirname(path), exist_ok=True)

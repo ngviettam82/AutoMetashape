@@ -28,18 +28,15 @@ for p in (_SCRIPTS_DIR, _SOURCE_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from autometashape.cluster import (  # noqa: E402
-    config as cfg_mod,
-    dual_share as ds_mod,
-    hardware as hw_mod,
-    orchestrator as orch_mod,
-)
-from scripts import (  # noqa: E402
-    cluster_monitor as mon_mod,
-    inspect_checkpoint as insp_mod,
-    launch_worker as lw_mod,
-    manage_queue as mq_mod,
-)
+from autometashape.cluster import config as cfg_mod  # noqa: E402
+from autometashape.cluster import dual_share as ds_mod  # noqa: E402
+from autometashape.cluster import hardware as hw_mod  # noqa: E402
+from autometashape.cluster import orchestrator as orch_mod  # noqa: E402
+
+from scripts import cluster_monitor as mon_mod  # noqa: E402
+from scripts import inspect_checkpoint as insp_mod  # noqa: E402
+from scripts import launch_worker as lw_mod  # noqa: E402
+from scripts import manage_queue as mq_mod  # noqa: E402
 
 
 def _read_text(path: str) -> str:

@@ -417,9 +417,19 @@ class TestHiddenDispatchTicketsAndMonitor(unittest.TestCase):
             with open(os.path.join(proj_dir, "SiteT.mtl"), "w", encoding="utf-8") as f:
                 f.write("newmtl m0\nmap_Kd SiteT.png\n")
             with open(os.path.join(proj_dir, "SiteT.png"), "wb") as f:
-                f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 1024)
+                f.write(
+                    b"\x89PNG\r\n\x1a\n"
+                    + struct.pack(">I4sIIBBBBB", 13, b"IHDR", 64, 64, 8, 2, 0, 0, 0)
+                    + b"\x00" * 1024
+                )
             with open(os.path.join(proj_dir, "SiteT_orthomosaic.tif"), "wb") as f:
-                f.write(b"II*\x00" + b"\x00" * 1500)
+                ifd = (
+                    struct.pack("<H", 2)
+                    + struct.pack("<HHII", 256, 4, 1, 512)
+                    + struct.pack("<HHII", 257, 4, 1, 512)
+                    + struct.pack("<I", 0)
+                )
+                f.write(b"II*\x00" + struct.pack("<I", 8) + ifd + b"\x00" * 1500)
             with open(os.path.join(proj_dir, "SiteT_orthomosaic.prj"), "w", encoding="utf-8") as f:
                 f.write('PROJCS["WGS 84 / UTM zone 48N"]')
             with open(os.path.join(proj_dir, "SiteT_orthomosaic.tfw"), "w", encoding="utf-8") as f:
@@ -625,9 +635,15 @@ class TestCoreAndClusterSafetyHardening(unittest.TestCase):
             with open(mtl_p, "w", encoding="utf-8") as f:
                 f.write("newmtl m0\nmap_Kd SiteV_u1_v1.tif\n")
             with open(tex_tif, "wb") as f:
-                f.write(b"II*\x00" + b"\x00" * 2048)
+                ifd = (
+                    struct.pack("<H", 2)
+                    + struct.pack("<HHII", 256, 4, 1, 64)
+                    + struct.pack("<HHII", 257, 4, 1, 64)
+                    + struct.pack("<I", 0)
+                )
+                f.write(b"II*\x00" + struct.pack("<I", 8) + ifd + b"\x00" * 2048)
             with open(tp_ply, "wb") as f:
-                f.write(b"ply\nformat binary_little_endian 1.0\nend_header\n" + b"\x00" * 512)
+                f.write(b"ply\nformat binary_little_endian 1.0\nelement vertex 10\nend_header\n" + b"\x00" * 512)
 
             ok_obj, _ = verify_obj_model(obj_p)
             self.assertTrue(ok_obj)

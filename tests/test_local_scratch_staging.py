@@ -192,6 +192,13 @@ class TestLocalScratchStagingSystem(unittest.TestCase):
             ]
             mock_chunk.model = MagicMock()
             mock_chunk.model.textures = [MagicMock()]
+
+            def _write_fake_obj(path, **_kwargs):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+
+            mock_chunk.exportModel.side_effect = _write_fake_obj
             mock_doc.chunk = mock_chunk
             mock_doc.chunks = [mock_chunk]
             mock_doc.addChunk.return_value = mock_chunk
@@ -325,6 +332,13 @@ class TestLocalScratchStagingSystem(unittest.TestCase):
             ]
             mock_chunk.model = MagicMock()
             mock_chunk.model.textures = [MagicMock()]
+
+            def _write_fake_obj(path, **_kwargs):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+
+            mock_chunk.exportModel.side_effect = _write_fake_obj
             mock_doc = MagicMock()
             mock_doc.chunk = mock_chunk
             mock_doc.chunks = [mock_chunk]

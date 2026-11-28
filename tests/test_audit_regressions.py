@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -881,9 +882,19 @@ class TestAuditRegressions(unittest.TestCase):
             with open(os.path.join(res_site, "SiteA.mtl"), "w", encoding="utf-8") as f:
                 f.write("newmtl m0\n")
             with open(os.path.join(res_site, "SiteA.png"), "wb") as f:
-                f.write(b"\x89PNG" + b"\x00" * 1024)
+                f.write(
+                    b"\x89PNG\r\n\x1a\n"
+                    + struct.pack(">I4sIIBBBBB", 13, b"IHDR", 64, 64, 8, 2, 0, 0, 0)
+                    + b"\x00" * 1024
+                )
             with open(os.path.join(res_site, "SiteA_orthomosaic.tif"), "wb") as f:
-                f.write(b"II*\x00" + b"\x00" * 1500)
+                ifd = (
+                    struct.pack("<H", 2)
+                    + struct.pack("<HHII", 256, 4, 1, 512)
+                    + struct.pack("<HHII", 257, 4, 1, 512)
+                    + struct.pack("<I", 0)
+                )
+                f.write(b"II*\x00" + struct.pack("<I", 8) + ifd + b"\x00" * 1500)
             with open(os.path.join(res_site, "SiteA_orthomosaic.prj"), "w", encoding="utf-8") as f:
                 f.write('PROJCS["WGS 84 / UTM zone 48N"]')
             with open(os.path.join(res_site, "SiteA_orthomosaic.tfw"), "w", encoding="utf-8") as f:
@@ -1007,7 +1018,13 @@ class TestAuditRegressions(unittest.TestCase):
                 with open(os.path.join(kwargs["output_dir"], "SiteZ.obj"), "wb") as f:
                     f.write(b"v 0 0 0\nf 1 1 1\n" * 200)
                 with open(os.path.join(kwargs["output_dir"], "SiteZ_orthomosaic.tif"), "wb") as f:
-                    f.write(b"II*\x00" + b"\x00" * 1500)
+                    ifd = (
+                        struct.pack("<H", 2)
+                        + struct.pack("<HHII", 256, 4, 1, 512)
+                        + struct.pack("<HHII", 257, 4, 1, 512)
+                        + struct.pack("<I", 0)
+                    )
+                    f.write(b"II*\x00" + struct.pack("<I", 8) + ifd + b"\x00" * 1500)
 
             sup = sup_mod.ClusterSupervisor(min_headroom_gb=0.01, concurrent=False)
             sup.add_job(

@@ -282,8 +282,7 @@ class TestWaveBGeometry(unittest.TestCase):
     def test_agl_vs_msl_rolling_shutter_and_hinge_discontinuity(self) -> None:
         # Non-DJI ground walkaround in highland city at 502m MSL over 500m ground tie points -> RS MUST disable
         ground_pts = [
-            SimpleNamespace(valid=True, coord=_Vec3([float(i % 5), float(i // 5), 500.0, 1.0]))
-            for i in range(30)
+            SimpleNamespace(valid=True, coord=_Vec3([float(i % 5), float(i // 5), 500.0, 1.0])) for i in range(30)
         ]
         msl_ground_chunk = SimpleNamespace(
             crs=_identity_crs_wkt('GEOGCRS["WGS 84"]'),
@@ -1067,7 +1066,7 @@ class TestWaveBGeometry(unittest.TestCase):
             wing_s_seam = [p for p in wing_t if p[0] >= 20.0]
             wing_s_ext = [(rng.uniform(30.0, 50.0), rng.uniform(0.0, 12.0), 0.0) for _ in range(3000)]
             src_aligned = wing_s_seam + wing_s_ext
-            px, py, pz = 25.0, 6.0, 4.0
+            px, py = 25.0, 6.0
             th = math.radians(-4.0)
             ct, st = math.cos(th), math.sin(th)
             src_perturbed = [

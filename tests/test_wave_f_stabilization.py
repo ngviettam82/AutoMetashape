@@ -14,6 +14,7 @@ import json
 import math
 import os
 import shlex
+import struct
 import sys
 import tempfile
 import typing
@@ -31,6 +32,7 @@ for _p in (_SCRIPTS_DIR, _SOURCE_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import cluster_abort as abort_cli  # noqa: E402
 import metashape_reconstruction as mr  # noqa: E402
 from autometashape.cluster import abort as abort_mod  # noqa: E402
 from autometashape.cluster import dual_share as dual_mod  # noqa: E402
@@ -43,8 +45,6 @@ from autometashape.core import icp_bridge as ib_mod  # noqa: E402
 from autometashape.core import pipeline as pipe_mod  # noqa: E402
 from autometashape.core import telemetry as tel_mod  # noqa: E402
 from autometashape.core import verification as ver_mod  # noqa: E402
-
-import cluster_abort as abort_cli  # noqa: E402
 
 
 class _WktCrs:
@@ -141,10 +141,7 @@ class TestWaveFCrsAndHygiene(unittest.TestCase):
         self.assertAlmostEqual(crs_mod.crs_linear_unit_to_meters(comp_ft), 1.0, places=6)
         self.assertAlmostEqual(crs_mod.crs_vertical_unit_to_meters(comp_ft), 1200.0 / 3937.0, places=6)
 
-        wgs_egm96 = _WktCrs(
-            'COMPD_CS["WGS 84 + EGM96 geoid height",'
-            'GEOGCS["WGS 84"],VERT_CS["EGM96",UNIT["metre",1]]]'
-        )
+        wgs_egm96 = _WktCrs('COMPD_CS["WGS 84 + EGM96 geoid height",GEOGCS["WGS 84"],VERT_CS["EGM96",UNIT["metre",1]]]')
         transform_calls: list[tuple] = []
 
         class _FakeCs:
@@ -253,11 +250,13 @@ class TestWaveFCrsAndHygiene(unittest.TestCase):
             z_after_2 = cons_a.reference.location.z
 
         self.assertFalse(out1["skipped"])
+        self.assertFalse(out2["skipped"])
+        self.assertAlmostEqual(out2["anchor_z0"], out1["anchor_z0"], places=6)
         self.assertAlmostEqual(z_after_1 * ft_to_m, 100.0, places=3)
         self.assertAlmostEqual(z_after_2, z_after_1, places=6)
         self.assertAlmostEqual(rtk_a.reference.accuracy.z, 0.05, places=6)
-        self.assertAlmostEqual(cons_a.reference.accuracy[2] * ft_to_m, 15.0, places=3)
-        self.assertAlmostEqual(far_cam.reference.accuracy[2] * ft_to_m, 20.0, places=3)
+        self.assertAlmostEqual(cons_a.reference.accuracy[2], 15.0, places=3)
+        self.assertAlmostEqual(far_cam.reference.accuracy[2], 20.0, places=3)
 
     def test_catastrophic_gps_outlier_keeps_visually_consistent_pose(self) -> None:
         """Camera with catastrophic >25m GPS error that agrees with visual neighbors keeps pose."""
@@ -640,14 +639,26 @@ class TestWaveFPipelineVerificationAndCluster(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as d:
+
+            def _make_tiff(width: int, height: int) -> bytes:
+                ifd = struct.pack("<H", 2)
+                ifd += struct.pack("<HHII", 256, 4, 1, width)
+                ifd += struct.pack("<HHII", 257, 4, 1, height)
+                ifd += struct.pack("<I", 0)
+                return b"II*\x00" + struct.pack("<I", 8) + ifd + b"\x00" * 1024
+
             dem_p = os.path.join(d, "Site_ortho_dem.tif")
             ort_p = os.path.join(d, "Site_orthomosaic.tif")
             ply_p = os.path.join(d, "Site_point_cloud.ply")
-            for tp in (dem_p, ort_p):
-                with open(tp, "wb") as f:
-                    f.write(b"II*\x00" + b"\x00" * 1020)
+            with open(dem_p, "wb") as f:
+                f.write(_make_tiff(64, 64))
+            with open(ort_p, "wb") as f:
+                f.write(_make_tiff(512, 512))
             with open(ply_p, "wb") as f:
-                f.write(b"ply\nformat ascii 1.0\n" + b"0 0 0\n" * 50)
+                f.write(
+                    b"ply\nformat ascii 1.0\nelement vertex 50\nproperty float x\n"
+                    b"property float y\nproperty float z\nend_header\n" + b"0 0 0\n" * 50
+                )
             ok_pc, _ = ver_mod.verify_point_cloud(ply_p)
             self.assertTrue(ok_pc)
             rep = ver_mod.verify_project_deliverables(
