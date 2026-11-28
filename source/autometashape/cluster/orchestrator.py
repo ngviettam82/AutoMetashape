@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import subprocess
 import sys
@@ -214,8 +215,16 @@ def build_cluster_crop_task(crop_method: str = "gps-square", padding: float | No
         code = (
             "import Metashape, math\n"
             "chunk = Metashape.app.document.chunk\n"
+            "cmeta = getattr(chunk, 'meta', None)\n"
+            "icp_locked = (cmeta is not None and '_autometashape_icp_merged_bounds' in cmeta "
+            "and str(cmeta['_autometashape_icp_merged_bounds']).strip() == '1')\n"
             "cams = [c for c in chunk.cameras if c.transform and c.enabled]\n"
-            "if len(cams) >= 2:\n"
+            "if not icp_locked and len(cams) >= 2:\n"
+            "    tf_scale = getattr(getattr(chunk, 'transform', None), 'scale', None) or 1.0\n"
+            "    chunk_scale = float(tf_scale) if (isinstance(tf_scale, (int, float)) "
+            "and math.isfinite(tf_scale) and tf_scale > 0.0) else 1.0\n"
+            "    dist_floor = 1000.0 / chunk_scale\n"
+            "    sigma_eps = 1e-3 / chunk_scale\n"
             "    rot = chunk.region.rot\n"
             "    rot_t = rot.t()\n"
             "    valid = [c for c in cams if (not c.reference or not c.reference.location or "
@@ -232,7 +241,7 @@ def build_cluster_crop_task(crop_method: str = "gps-square", padding: float | No
             "    sigma_d = 1.4826 * mad_d\n"
             "    inlier_xs, inlier_ys, inlier_zs = [], [], []\n"
             "    for x, y, z, d in zip(xs, ys, zs, dists):\n"
-            "        if sigma_d > 1e-3 and (d - med_d) > max(1000.0, 5.0 * sigma_d): continue\n"
+            "        if sigma_d > sigma_eps and (d - med_d) > max(dist_floor, 5.0 * sigma_d): continue\n"
             "        inlier_xs.append(x); inlier_ys.append(y); inlier_zs.append(z)\n"
             "    if len(inlier_xs) < 2: inlier_xs, inlier_ys, inlier_zs = xs, ys, zs\n"
             "    best_area, best_theta, best_bounds = float('inf'), 0.0, (0.0, 0.0, 0.0, 0.0)\n"
@@ -261,7 +270,7 @@ def build_cluster_crop_task(crop_method: str = "gps-square", padding: float | No
             "            mad_pz = devs_pz[len(devs_pz) // 2]\n"
             "            sigma_pz = 1.4826 * mad_pz\n"
             "            filtered_pt_zs = [z for z in pt_zs if abs(z - med_pz) <= 4.0 * sigma_pz] "
-            "if sigma_pz > 1e-3 else pt_zs\n"
+            "if sigma_pz > sigma_eps else pt_zs\n"
             "            all_zs = inlier_zs + (filtered_pt_zs if filtered_pt_zs else pt_zs)\n"
             "            med_cam_z = sorted(inlier_zs)[len(inlier_zs) // 2]\n"
             "            flight_height = abs(med_cam_z - med_pz)\n"
@@ -279,7 +288,7 @@ def build_cluster_crop_task(crop_method: str = "gps-square", padding: float | No
             "        min_z, max_z = min(all_zs), max(all_zs)\n"
             "        span_z = max(orig_span_z, (max_z - min_z) * (1.0 + 2.0 * padding))\n"
             "        mid_z = (min_z + max_z) * 0.5\n"
-            "    fov_margin = flight_height * 0.35 if flight_height > 1e-3 else 0.0\n"
+            "    fov_margin = flight_height * 0.35 if flight_height > sigma_eps else 0.0\n"
             "    margin_x = max(span_x * padding, fov_margin)\n"
             "    margin_y = max(span_y * padding, fov_margin)\n"
             "    side_x = span_x + 2.0 * margin_x\n"
@@ -300,7 +309,11 @@ def build_cluster_crop_task(crop_method: str = "gps-square", padding: float | No
         code = (
             "import Metashape, math\n"
             "chunk = Metashape.app.document.chunk\n"
-            "pts = [p.coord for p in chunk.tie_points.points if p.valid] if chunk.tie_points else []\n"
+            "cmeta = getattr(chunk, 'meta', None)\n"
+            "icp_locked = (cmeta is not None and '_autometashape_icp_merged_bounds' in cmeta "
+            "and str(cmeta['_autometashape_icp_merged_bounds']).strip() == '1')\n"
+            "pts = ([p.coord for p in chunk.tie_points.points if p.valid] "
+            "if (not icp_locked and chunk.tie_points) else [])\n"
             "if len(pts) >= 10:\n"
             "    rot = chunk.region.rot\n"
             "    rot_t = rot.t()\n"
@@ -788,7 +801,7 @@ def build_unified_cluster_pipeline_tasks(
     tiepoint_limit: int = 40000,
     filter_stationary_points: bool = True,
     guided_matching: bool = True,
-    adaptive_fitting: bool = True,
+    adaptive_fitting: bool = False,
     filter_tiepoints: bool = True,
     crop_method: str = "gps-square",
     crop_padding: float = 0.05,
@@ -975,31 +988,73 @@ def build_unified_cluster_pipeline_tasks(
         )
 
     # Geodesy / Projection Setup for DEM & Ortho
-    from autometashape.core.telemetry import is_projected_crs
+    from autometashape.core.crs_utils import (
+        classify_crs,
+        crs_linear_unit_to_meters,
+        is_compound_or_geoid_crs,
+        is_linear_crs,
+    )
 
-    proj = Metashape.OrthoProjection()
-    target_crs = chunk.crs if chunk else None
-    if chunk and chunk.crs and not is_projected_crs(chunk.crs):
-        gps_cams = [
-            c
-            for c in chunk.cameras
-            if c.reference
-            and c.reference.location
-            and (abs(c.reference.location.x) > 0.001 or abs(c.reference.location.y) > 0.001)
-        ]
-        if gps_cams:
-            avg_lon = sum(c.reference.location.x for c in gps_cams) / len(gps_cams)
-            avg_lat = sum(c.reference.location.y for c in gps_cams) / len(gps_cams)
-            utm_epsg = _compute_utm_epsg(avg_lon, avg_lat)
+    def _build_proj_pair(preserve_vertical: bool) -> tuple[Any, Any]:
+        p_obj = Metashape.OrthoProjection()
+        raw_crs = getattr(chunk, "crs", None) if chunk else None
+        sel_crs = raw_crs
+        if (
+            raw_crs
+            and classify_crs(raw_crs) == "geographic"
+            and not (preserve_vertical and is_compound_or_geoid_crs(raw_crs))
+        ):
+            lons: list[float] = []
+            lats: list[float] = []
+            for cam in getattr(chunk, "cameras", None) or []:
+                ref = getattr(cam, "reference", None)
+                loc = getattr(ref, "location", None) if ref is not None else None
+                if loc is None or not getattr(ref, "enabled", True):
+                    continue
+                try:
+                    lon, lat = float(loc.x), float(loc.y)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    math.isfinite(lon)
+                    and math.isfinite(lat)
+                    and -180.0 <= lon <= 180.0
+                    and -90.0 <= lat <= 90.0
+                    and (abs(lat) > 0.001 or abs(lon) > 0.001)
+                ):
+                    lons.append(lon)
+                    lats.append(lat)
+            if lons and lats:
+                lats.sort()
+                med_lat = lats[len(lats) // 2]
+                sin_sum = sum(math.sin(math.radians(v)) for v in lons)
+                cos_sum = sum(math.cos(math.radians(v)) for v in lons)
+                if abs(sin_sum) > 1e-12 or abs(cos_sum) > 1e-12:
+                    mean_lon = math.degrees(math.atan2(sin_sum, cos_sum))
+                    offsets = sorted(((v - mean_lon + 180.0) % 360.0) - 180.0 for v in lons)
+                    med_lon = ((mean_lon + offsets[len(offsets) // 2] + 180.0) % 360.0) - 180.0
+                else:
+                    lons.sort()
+                    med_lon = lons[len(lons) // 2]
+                utm_epsg = _compute_utm_epsg(med_lon, med_lat)
+                try:
+                    sel_crs = Metashape.CoordinateSystem(f"EPSG::{utm_epsg}")
+                except Exception:
+                    sel_crs = raw_crs
+        if sel_crs:
             try:
-                target_crs = Metashape.CoordinateSystem(f"EPSG::{utm_epsg}")
+                p_obj.crs = sel_crs
             except Exception:
-                target_crs = chunk.crs
-    if target_crs:
-        try:
-            proj.crs = target_crs
-        except Exception:
-            pass
+                pass
+        return p_obj, sel_crs
+
+    dem_proj, dem_crs = _build_proj_pair(preserve_vertical=True)
+    proj, target_crs = _build_proj_pair(preserve_vertical=False)
+    ortho_is_metric = target_crs is not None and is_linear_crs(target_crs)
+    ortho_unit_m = crs_linear_unit_to_meters(target_crs) if ortho_is_metric else 1.0
+    eff_ortho_res = 0.0
+    if ortho_resolution and ortho_resolution > 0 and ortho_is_metric:
+        eff_ortho_res = float(ortho_resolution) / ortho_unit_m if ortho_unit_m > 0.0 else float(ortho_resolution)
 
     # 7. Digital Elevation Model (DEM)
     if build_dem:
@@ -1008,8 +1063,8 @@ def build_unified_cluster_pipeline_tasks(
         t_dm.source_data = dem_source
         t_dm.interpolation = Metashape.Interpolation.EnabledInterpolation
         t_dm.replace_asset = True
-        if target_crs:
-            t_dm.projection = proj
+        if dem_crs:
+            t_dm.projection = dem_proj
         tasks.append(t_dm)
         stage_info.append(("BuildDem", "dem", "Building Digital Elevation Model (DEM/DSM)"))
 
@@ -1022,9 +1077,10 @@ def build_unified_cluster_pipeline_tasks(
         t_om.fill_holes = fill_holes
         t_om.ghosting_filter = ghosting_filter
         t_om.cull_faces = ortho_cull_faces
-        t_om.projection = proj
-        if ortho_resolution and ortho_resolution > 0:
-            t_om.resolution = float(ortho_resolution)
+        if target_crs:
+            t_om.projection = proj
+        if eff_ortho_res > 0:
+            t_om.resolution = eff_ortho_res
         tasks.append(t_om)
         stage_info.append(("BuildOrthomosaic", "ortho", "Generating Orthomosaic"))
 
@@ -1119,8 +1175,8 @@ def build_unified_cluster_pipeline_tasks(
         comp.tiff_big = True
         t_dem.image_compression = comp
         t_dem.save_world = True
-        if target_crs:
-            t_dem.projection = proj
+        if dem_crs:
+            t_dem.projection = dem_proj
         t_dem.path = get_exp_path(dem_out)
         tasks.append(t_dem)
         stage_info.append(("ExportRaster", "export", "Exporting GeoTIFF Elevation Model (DEM)"))
@@ -1137,8 +1193,8 @@ def build_unified_cluster_pipeline_tasks(
         t_ortho.save_alpha = True
         if target_crs:
             t_ortho.projection = proj
-        if ortho_resolution and ortho_resolution > 0:
-            t_ortho.resolution = float(ortho_resolution)
+        if eff_ortho_res > 0:
+            t_ortho.resolution = eff_ortho_res
         t_ortho.path = get_exp_path(ortho_out)
         tasks.append(t_ortho)
         stage_info.append(("ExportRaster", "export", "Exporting GeoTIFF Orthomosaic"))
@@ -1382,6 +1438,20 @@ def _find_blocking_batch_id(net_client, rel_psx: str) -> int | None:
     return None
 
 
+def _collect_task_dicts(container: Any) -> list[dict]:
+    """Collect both singular ``task`` and plural ``tasks`` dicts from a batchInfo object."""
+    if not isinstance(container, dict):
+        return []
+    out: list[dict] = []
+    single_t = container.get("task")
+    if isinstance(single_t, dict):
+        out.append(single_t)
+    plural_t = container.get("tasks")
+    if isinstance(plural_t, list):
+        out.extend(t for t in plural_t if isinstance(t, dict))
+    return out
+
+
 def _reap_holding_workers(net_client, batch_ids: set[int], shared_root: str) -> list[str]:
     """Dispatch watchdog abort signals to any online worker still executing a batch in ``batch_ids``."""
     if not batch_ids or not shared_root or not os.path.isdir(shared_root):
@@ -1389,17 +1459,19 @@ def _reap_holding_workers(net_client, batch_ids: set[int], shared_root: str) -> 
     reaped_hosts: list[str] = []
     try:
         from autometashape.cluster.abort import dispatch_abort_signal
-        from autometashape.cluster.hardware import is_healthy_online_worker, normalize_rpc_list_response
+        from autometashape.cluster.hardware import normalize_rpc_list_response
 
         holding_worker_ids: set[int] = set()
         if hasattr(net_client, "batchInfo"):
             for bid in batch_ids:
                 try:
                     info = net_client.batchInfo(bid)
-                    if isinstance(info, dict):
-                        for t in info.get("tasks") or []:
-                            if isinstance(t, dict) and t.get("worker_id") is not None:
-                                holding_worker_ids.add(t["worker_id"])
+                    for t in _collect_task_dicts(info):
+                        t_state = str(t.get("state") or "").strip().lower()
+                        if t_state in ("completed", "finished"):
+                            continue
+                        if t.get("worker_id") is not None:
+                            holding_worker_ids.add(t["worker_id"])
                 except Exception:
                     pass
 
@@ -1407,14 +1479,15 @@ def _reap_holding_workers(net_client, batch_ids: set[int], shared_root: str) -> 
         workers = normalize_rpc_list_response(raw_w, "workers")
         seen_nodes: set[str] = set()
         for w in workers:
-            if not is_healthy_online_worker(w):
+            w_state = str(w.get("state") if isinstance(w, dict) else getattr(w, "state", "") or "").strip().lower()
+            if w_state in ("offline", "disconnected"):
                 continue
             wid = w.get("worker_id")
             w_bid = w.get("batch_id")
             hname = str(w.get("hostname") or "").strip()
             if not hname:
                 continue
-            if (w_bid in batch_ids) or (wid in holding_worker_ids):
+            if (w_bid in batch_ids) or (wid in holding_worker_ids and (w_bid is None or w_bid in batch_ids)):
                 key = hname.lower()
                 if key not in seen_nodes:
                     seen_nodes.add(key)
@@ -1459,20 +1532,41 @@ def clear_stale_project_lock(shared_root: str, rel_psx: str) -> tuple[bool, str]
         try:
             import fcntl
 
-            fd = os.open(lock_file, os.O_RDONLY)
+            opened_rw = True
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except (BlockingIOError, OSError) as flock_err:
-                err_no = getattr(flock_err, "errno", None)
-                if isinstance(flock_err, BlockingIOError) or err_no in (
-                    errno.EACCES,
-                    errno.EAGAIN,
-                    getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
-                ):
+                fd = os.open(lock_file, os.O_RDWR)
+            except FileNotFoundError:
+                return True, ""
+            except OSError as open_err:
+                if getattr(open_err, "errno", None) in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    try:
+                        fd = os.open(lock_file, os.O_RDONLY)
+                    except FileNotFoundError:
+                        return True, ""
+                    opened_rw = False
+                else:
+                    raise
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if opened_rw and hasattr(fcntl, "lockf"):
+                        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as lock_err:
                     raise RuntimeError(
-                        f"Project lock '{lock_file}' is still actively held by a running POSIX process ({flock_err}); "
+                        f"Project lock '{lock_file}' is still actively held or unverifiable ({lock_err}); "
                         "refusing to unlink live lock."
-                    ) from flock_err
+                    ) from lock_err
+                try:
+                    os.remove(lock_file)
+                    print(f"  [Cluster] Cleared stale project lock after batch release: {lock_file}", flush=True)
+                    return True, lock_file
+                except FileNotFoundError:
+                    return True, ""
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"Project lock '{lock_file}' is still actively held by a running process ({exc}); "
+                        "refusing to force-dispatch a duplicate batch on the same project."
+                    ) from exc
             finally:
                 try:
                     os.close(fd)
@@ -1485,6 +1579,8 @@ def clear_stale_project_lock(shared_root: str, rel_psx: str) -> tuple[bool, str]
         os.remove(lock_file)
         print(f"  [Cluster] Cleared stale project lock after batch release: {lock_file}", flush=True)
         return True, lock_file
+    except FileNotFoundError:
+        return True, ""
     except OSError as exc:
         raise RuntimeError(
             f"Project lock '{lock_file}' is still actively held by a running process ({exc}); "
@@ -1511,9 +1607,10 @@ def _wait_for_batch_path_release(
     blocker = _find_blocking_batch_id(net_client, rel_psx)
     if blocker is None:
         return None
-    deadline = time.time() + max(0.0, float(timeout_s))
-    reap_dispatched = False
-    reap_at = time.time() + 2.0
+    t_start = time.time()
+    deadline = t_start + max(0.0, float(timeout_s))
+    next_reap_idx = 0
+    reap_offsets = (2.0, 12.0)
     while True:
         blocker = _find_blocking_batch_id(net_client, rel_psx)
         if blocker is None:
@@ -1522,15 +1619,16 @@ def _wait_for_batch_path_release(
         now = time.time()
         if now >= deadline:
             return blocker
-        if allow_reap and not reap_dispatched and now >= reap_at and shared_root:
-            reaped = _reap_holding_workers(net_client, blocking_ids, shared_root)
-            reap_dispatched = True
-            if reaped:
-                print(
-                    f"  [Cluster] Dispatched watchdog reap to worker(s) {', '.join(reaped)} "
-                    f"to release '{rel_psx}' (batch #{blocker})...",
-                    flush=True,
-                )
+        if allow_reap and shared_root and next_reap_idx < len(reap_offsets):
+            if now >= t_start + reap_offsets[next_reap_idx]:
+                reaped = _reap_holding_workers(net_client, blocking_ids, shared_root)
+                next_reap_idx += 1
+                if reaped:
+                    print(
+                        f"  [Cluster] Dispatched watchdog reap to worker(s) {', '.join(reaped)} "
+                        f"to release '{rel_psx}' (batch #{blocker})...",
+                        flush=True,
+                    )
         time.sleep(0.5)
 
 
@@ -1632,6 +1730,8 @@ def safe_create_cluster_batch(
         )
         if blocker is None and shared_root:
             clear_stale_project_lock(shared_root, rel_psx)
+    elif force_fresh and shared_root:
+        clear_stale_project_lock(shared_root, rel_psx)
 
     try:
         batch_id = net_client.createBatch(rel_psx, net_tasks)
@@ -1818,8 +1918,19 @@ def evaluate_cluster_batch_info(b_info: dict) -> tuple[str, bool, str]:
     if not isinstance(b_info, dict):
         return "failed", False, "Invalid batchInfo structure received from cluster server"
 
+    def _normalize_task_errors(raw: Any) -> list[Any]:
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            return [raw] if raw.strip() else []
+        if isinstance(raw, dict):
+            return [raw] if raw else []
+        if isinstance(raw, (list, tuple, set)):
+            return [x for x in raw if x is not None and (not isinstance(x, str) or x.strip())]
+        return [str(raw)] if raw else []
+
     state = str(b_info.get("state") or "").lower()
-    tasks_info = b_info.get("tasks") or []
+    tasks_info = _collect_task_dicts(b_info)
 
     has_failed = bool(
         state in ("failed", "aborted", "cancelled")
@@ -1830,8 +1941,8 @@ def evaluate_cluster_batch_info(b_info: dict) -> tuple[str, bool, str]:
             str(t.get("state") or "").lower() in ("failed", "aborted", "cancelled")
             or t.get("failed")
             or t.get("aborted")
+            or bool(_normalize_task_errors(t.get("errors")))
             for t in tasks_info
-            if isinstance(t, dict)
         )
     )
 
@@ -1851,9 +1962,7 @@ def evaluate_cluster_batch_info(b_info: dict) -> tuple[str, bool, str]:
         elif isinstance(last_err, str) and last_err.strip():
             _add_msg(last_err)
         for t in tasks_info:
-            if not isinstance(t, dict):
-                continue
-            for err in t.get("errors") or []:
+            for err in _normalize_task_errors(t.get("errors")):
                 if isinstance(err, dict):
                     _add_msg(str(err.get("message") or err.get("type") or err))
                 else:

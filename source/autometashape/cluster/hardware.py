@@ -597,8 +597,8 @@ def probe_metashape_gpu_mask(
         stdout = res.stdout or ""
         s_tok = "===AM_GPUS_START==="
         e_tok = "===AM_GPUS_END==="
-        if s_tok in stdout and e_tok in stdout:
-            payload = stdout.split(s_tok, 1)[1].split(e_tok, 1)[0].strip()
+        if res.returncode == 0 and s_tok in stdout and e_tok in stdout:
+            payload = stdout.rsplit(s_tok, 1)[1].split(e_tok, 1)[0].strip()
             raw_gpus = json.loads(payload)
             if isinstance(raw_gpus, list):
                 mask, devs = compute_discrete_gpu_mask(raw_gpus)

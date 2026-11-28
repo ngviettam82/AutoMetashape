@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import Metashape
@@ -49,7 +49,7 @@ from autometashape.cluster.hardware import (
     is_healthy_online_worker,
     normalize_rpc_list_response,
 )
-from autometashape.core.verification import verify_project_deliverables
+from autometashape.core.verification import inspect_geotiff_header, verify_project_deliverables
 from autometashape.ipc.protocol import configure_utf8_stdio
 
 
@@ -259,18 +259,180 @@ def _obj_declares_mtllib(obj_path: str) -> bool:
         return False
 
 
-def verify_deliverables(result_dir: str, proj_name: str) -> Dict[str, Any]:
+def _collect_batch_task_records(batch: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return both singular ``task`` and plural ``tasks`` dicts from a cluster batch record."""
+    records: List[Dict[str, Any]] = []
+    single_task = batch.get("task")
+    if isinstance(single_task, dict):
+        records.append(single_task)
+    plural_tasks = batch.get("tasks")
+    if isinstance(plural_tasks, list):
+        records.extend(t for t in plural_tasks if isinstance(t, dict))
+    return records
+
+
+def _infer_expected_assets_from_batch(
+    batch: Dict[str, Any],
+    result_dir: str,
+    proj_name: str,
+) -> List[str]:
+    """Infer expected deliverable asset types from cluster batch tasks/params (plus disk presence)."""
+    expected: List[str] = []
+
+    def _add(asset: str) -> None:
+        if asset not in expected:
+            expected.append(asset)
+
+    flag_patterns: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+        (
+            "obj",
+            re.compile(
+                r"(?:(?<![A-Za-z0-9_-])--export-obj(?![A-Za-z0-9_-])|\bexport_obj[\"']?\s*[:=]\s*true\b)",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "glb",
+            re.compile(
+                r"(?:(?<![A-Za-z0-9_-])--export-glb(?![A-Za-z0-9_-])|\bexport_glb[\"']?\s*[:=]\s*true\b)",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "ortho",
+            re.compile(
+                r"(?:(?<![A-Za-z0-9_-])--export-ortho(?![A-Za-z0-9_-])"
+                r"|\bexport_ortho[\"']?\s*[:=]\s*true\b|\bexport_orthomosaic[\"']?\s*[:=]\s*true\b)",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "dem",
+            re.compile(
+                r"(?:(?<![A-Za-z0-9_-])--export-dem(?![A-Za-z0-9_-])|\bexport_dem[\"']?\s*[:=]\s*true\b)",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "point_cloud",
+            re.compile(
+                r"(?:(?<![A-Za-z0-9_-])--export-point-cloud(?![A-Za-z0-9_-])"
+                r"|\bexport_point_cloud[\"']?\s*[:=]\s*true\b)",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "report",
+            re.compile(
+                r"(?:(?<![A-Za-z0-9_-])--export-report(?![A-Za-z0-9_-])|\bexport_report[\"']?\s*[:=]\s*true\b)",
+                re.IGNORECASE,
+            ),
+        ),
+    )
+
+    for task_rec in _collect_batch_task_records(batch):
+        blobs: List[str] = []
+        for field in ("command", "args", "script", "code", "params"):
+            val = task_rec.get(field)
+            if val is not None:
+                blobs.append(json.dumps(val, default=str) if isinstance(val, (dict, list)) else str(val))
+        combined = "\n".join(blobs)
+        for asset, pat in flag_patterns:
+            if combined and pat.search(combined) is not None:
+                _add(asset)
+
+        t_name = str(task_rec.get("name") or task_rec.get("type") or "").lower()
+        t_params = task_rec.get("params") if isinstance(task_rec.get("params"), dict) else {}
+        t_path = str(t_params.get("path") or task_rec.get("path") or "").lower()
+        t_src = str(t_params.get("source_data") or "").lower()
+        t_fmt = str(t_params.get("format") or "").lower()
+        if "exportmodel" in t_name:
+            if t_path.endswith(".glb") or "gltf" in t_fmt or "glb" in t_fmt:
+                _add("glb")
+            elif t_path.endswith(".obj") or "obj" in t_fmt:
+                _add("obj")
+        elif "exportraster" in t_name:
+            is_dem_p = bool(re.search(r"(?:^|[\\/_-])(?:dem|dsm|elevation)(?:[_.-]|$)", t_path))
+            is_ortho_p = bool(re.search(r"(?:^|[\\/_-])(?:orthomosaic|ortho)(?:[_.-]|$)", t_path))
+            if is_dem_p or "elevation" in t_src:
+                _add("dem")
+            elif is_ortho_p or "orthomosaic" in t_src:
+                _add("ortho")
+        elif "exportpointcloud" in t_name:
+            if ("tiepoints" not in t_src) and (not t_path.endswith("_tie_points.ply")):
+                _add("point_cloud")
+        elif "exportreport" in t_name:
+            _add("report")
+
+    if result_dir and os.path.isdir(result_dir):
+        norm_proj = unicodedata.normalize("NFC", proj_name).lower() if proj_name else ""
+        try:
+            names = sorted(os.listdir(result_dir))
+        except OSError:
+            names = []
+        for fname in names:
+            if not os.path.isfile(os.path.join(result_dir, fname)):
+                continue
+            low = unicodedata.normalize("NFC", fname).lower()
+            if norm_proj and not (
+                low.startswith(norm_proj + ".") or low.startswith(norm_proj + "_") or low.startswith(norm_proj + "-")
+            ):
+                continue
+            if low.endswith(".obj"):
+                _add("obj")
+            elif low.endswith(".glb"):
+                _add("glb")
+            elif re.search(r"(?:^|[_-])(?:dem|dsm|elevation)(?:[_.-]|$)", low) and low.endswith((".tif", ".tiff")):
+                _add("dem")
+            elif re.search(r"(?:^|[_-])(?:orthomosaic|ortho)(?:[_.-]|$)", low) and low.endswith((".tif", ".tiff")):
+                _add("ortho")
+            elif low.endswith((".laz", ".las", ".e57", ".xyz")) or (
+                low.endswith(".ply") and not low.endswith(("_mesh.ply", "_tie_points.ply"))
+            ):
+                _add("point_cloud")
+            elif low.endswith(".pdf"):
+                _add("report")
+
+    return expected
+
+
+def verify_deliverables(
+    result_dir: str,
+    proj_name: str,
+    expected_assets: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """Inspect deliverables in result directory via canonical structural verification."""
     if not os.path.isdir(result_dir):
         return {"intact": False, "reason": "Directory does not exist"}
 
     escaped_dir = glob.escape(result_dir)
-    obj_files = sorted(glob.glob(os.path.join(escaped_dir, "*.obj")))
-    obj_bytes = os.path.getsize(obj_files[0]) if obj_files else 0
-    obj_sz = obj_bytes / (1024 * 1024)
+    all_entries = sorted(f for f in os.listdir(result_dir) if os.path.isfile(os.path.join(result_dir, f)))
+    entries_by_low = {unicodedata.normalize("NFC", f).lower(): f for f in all_entries}
 
-    glb_files = sorted(glob.glob(os.path.join(escaped_dir, "*.glb")))
-    mtl_files = sorted(glob.glob(os.path.join(escaped_dir, "*.mtl")))
+    proj_low = unicodedata.normalize("NFC", proj_name).lower() if proj_name else ""
+    generic_stems = {
+        "mesh",
+        "model",
+        "point_cloud",
+        "dense_cloud",
+        "ortho",
+        "orthomosaic",
+        "dem",
+        "dsm",
+        "report",
+    }
+
+    def _matches_project_file(path_str: str) -> bool:
+        if not proj_low:
+            return True
+        b_low = unicodedata.normalize("NFC", os.path.basename(path_str)).lower()
+        if b_low.startswith((proj_low + ".", proj_low + "_", proj_low + "-")):
+            return True
+        return os.path.splitext(b_low)[0] in generic_stems
+
+    obj_files = sorted(p for p in glob.glob(os.path.join(escaped_dir, "*.obj")) if _matches_project_file(p))
+    glb_files = sorted(p for p in glob.glob(os.path.join(escaped_dir, "*.glb")) if _matches_project_file(p))
+    mtl_files = sorted(p for p in glob.glob(os.path.join(escaped_dir, "*.mtl")) if _matches_project_file(p))
     img_candidates = sorted(
         glob.glob(os.path.join(escaped_dir, "*.png"))
         + glob.glob(os.path.join(escaped_dir, "*.tif"))
@@ -278,21 +440,22 @@ def verify_deliverables(result_dir: str, proj_name: str) -> Dict[str, Any]:
         + glob.glob(os.path.join(escaped_dir, "*.jpg"))
         + glob.glob(os.path.join(escaped_dir, "*.jpeg"))
     )
-    proj_low = unicodedata.normalize("NFC", proj_name).lower()
-    ortho_files = sorted(glob.glob(os.path.join(escaped_dir, "*_orthomosaic.tif")))
-    if not ortho_files:
-        ortho_files = sorted(
-            p
-            for p in (glob.glob(os.path.join(escaped_dir, "*.tif")) + glob.glob(os.path.join(escaped_dir, "*.tiff")))
-            if "_orthomosaic" in unicodedata.normalize("NFC", os.path.basename(p)).lower()
+    all_tifs = sorted(glob.glob(os.path.join(escaped_dir, "*.tif")) + glob.glob(os.path.join(escaped_dir, "*.tiff")))
+    ortho_files = sorted(
+        p
+        for p in all_tifs
+        if _matches_project_file(p)
+        and re.search(
+            r"(?:^|[_-])(?:orthomosaic|ortho)(?:[_.-]|$)",
+            unicodedata.normalize("NFC", os.path.basename(p)).lower(),
         )
-    ortho_bytes = os.path.getsize(ortho_files[0]) if ortho_files else 0
-    ortho_sz = ortho_bytes / (1024 * 1024)
-
+        is not None
+    )
     dem_files = sorted(
         p
-        for p in (glob.glob(os.path.join(escaped_dir, "*.tif")) + glob.glob(os.path.join(escaped_dir, "*.tiff")))
-        if re.search(
+        for p in all_tifs
+        if _matches_project_file(p)
+        and re.search(
             r"(?:^|[_-])(?:dem|dsm|elevation)(?:[_.-]|$)",
             unicodedata.normalize("NFC", os.path.basename(p)).lower(),
         )
@@ -302,18 +465,15 @@ def verify_deliverables(result_dir: str, proj_name: str) -> Dict[str, Any]:
     tex_files = [
         p
         for p in img_candidates
-        if os.path.normcase(os.path.abspath(p)) not in non_tex_rasters
-        and proj_low in unicodedata.normalize("NFC", os.path.basename(p)).lower()
+        if os.path.normcase(os.path.abspath(p)) not in non_tex_rasters and _matches_project_file(p)
     ]
     cloud_files = [
         p
         for ext in ("*.laz", "*.las", "*.ply", "*.e57", "*.xyz")
         for p in glob.glob(os.path.join(escaped_dir, ext))
-        if not os.path.basename(p).lower().endswith(("_mesh.ply", "_tie_points.ply"))
+        if _matches_project_file(p) and not os.path.basename(p).lower().endswith(("_mesh.ply", "_tie_points.ply"))
     ]
-    pdf_files = sorted(glob.glob(os.path.join(escaped_dir, "*.pdf")))
-    prj_files = glob.glob(os.path.join(escaped_dir, "*.prj"))
-    tfw_files = glob.glob(os.path.join(escaped_dir, "*.tfw"))
+    pdf_files = sorted(p for p in glob.glob(os.path.join(escaped_dir, "*.pdf")) if _matches_project_file(p))
 
     present_expected: List[str] = []
     if obj_files:
@@ -328,33 +488,79 @@ def verify_deliverables(result_dir: str, proj_name: str) -> Dict[str, Any]:
         present_expected.append("point_cloud")
     if pdf_files:
         present_expected.append("report")
+    for req_asset in expected_assets or []:
+        if req_asset not in present_expected:
+            present_expected.append(req_asset)
 
     if present_expected:
-        canonical = verify_project_deliverables(
-            result_dir, project_name=proj_name, expected_assets=present_expected
-        )
-        requires_mtl_tex = ("obj" in present_expected) and (bool(mtl_files) or _obj_declares_mtllib(obj_files[0]))
-        mtl_tex_ok = (bool(mtl_files) and len(tex_files) >= 1) if requires_mtl_tex else True
-        intact = bool(canonical.get("status") == "PASS" and mtl_tex_ok)
+        canonical = verify_project_deliverables(result_dir, project_name=proj_name, expected_assets=present_expected)
     else:
         canonical = verify_project_deliverables(result_dir, project_name=proj_name, expected_assets=["psx"])
+
+    assets_checked = canonical.get("assets_checked") or {}
+    obj_info = assets_checked.get("obj") or {}
+    matched_obj_name = obj_info.get("filename")
+    matched_obj_path = os.path.join(result_dir, matched_obj_name) if matched_obj_name else None
+    obj_bytes = int(obj_info.get("size_bytes") or 0) if obj_info else 0
+    obj_sz = obj_bytes / (1024 * 1024)
+
+    ortho_info = assets_checked.get("ortho") or {}
+    matched_ortho_name = ortho_info.get("filename")
+    ortho_bytes = int(ortho_info.get("size_bytes") or 0) if ortho_info else 0
+    ortho_sz = ortho_bytes / (1024 * 1024)
+
+    dem_info = assets_checked.get("dem") or {}
+    matched_dem_name = dem_info.get("filename")
+
+    if matched_ortho_name:
+        ortho_stem_low = os.path.splitext(unicodedata.normalize("NFC", matched_ortho_name))[0].lower()
+        has_prj = f"{ortho_stem_low}.prj" in entries_by_low
+        has_tfw = f"{ortho_stem_low}.tfw" in entries_by_low
+        has_emb = bool(inspect_geotiff_header(os.path.join(result_dir, matched_ortho_name)).get("has_geotiff_spatial"))
+        spatial_ok = bool((has_prj and has_tfw) or has_emb)
+    elif matched_dem_name:
+        dem_stem_low = os.path.splitext(unicodedata.normalize("NFC", matched_dem_name))[0].lower()
+        has_dem_prj = f"{dem_stem_low}.prj" in entries_by_low
+        has_dem_tfw = f"{dem_stem_low}.tfw" in entries_by_low
+        has_dem_emb = bool(
+            inspect_geotiff_header(os.path.join(result_dir, matched_dem_name)).get("has_geotiff_spatial")
+        )
+        spatial_ok = bool((has_dem_prj and has_dem_tfw) or has_dem_emb)
+    else:
+        spatial_ok = False
+
+    if present_expected:
+        requires_mtl_tex = (
+            ("obj" in present_expected)
+            and bool(matched_obj_path)
+            and (bool(mtl_files) or _obj_declares_mtllib(matched_obj_path))
+        )
+        mtl_tex_ok = (bool(mtl_files) and len(tex_files) >= 1) if requires_mtl_tex else True
+        ortho_spatial_ok = spatial_ok if ("ortho" in present_expected and matched_ortho_name) else True
+        intact = bool(canonical.get("status") == "PASS" and mtl_tex_ok and ortho_spatial_ok)
+    else:
+        mtl_tex_ok = True
+        ortho_spatial_ok = True
         intact = bool(canonical.get("status") == "PASS")
 
     result: Dict[str, Any] = {
         "intact": intact,
-        "obj": os.path.basename(obj_files[0]) if obj_files else None,
+        "obj": matched_obj_name,
         "obj_sz_mb": round(obj_sz, 1),
         "mtl": bool(mtl_files),
         "textures_count": len(tex_files),
-        "ortho": os.path.basename(ortho_files[0]) if ortho_files else None,
+        "ortho": matched_ortho_name,
         "ortho_sz_mb": round(ortho_sz, 1),
-        "spatial": bool(prj_files and tfw_files),
+        "spatial": spatial_ok,
     }
     if not intact:
         reasons = list(canonical.get("errors") or [])
         has_tex_err = any("texture" in r.lower() or "mtl" in r.lower() for r in reasons)
         if present_expected and not mtl_tex_ok and not has_tex_err:
             reasons.append("Missing OBJ texture atlas (.mtl or texture image files)")
+        if present_expected and not ortho_spatial_ok and matched_ortho_name:
+            ortho_stem = os.path.splitext(matched_ortho_name)[0]
+            reasons.append(f"Missing companion spatial reference files ({ortho_stem}.prj / {ortho_stem}.tfw)")
         result["reason"] = "; ".join(reasons) or "Deliverable integrity check failed"
     return result
 
@@ -392,13 +598,48 @@ def audit_memory_allocation_faults(
     batches: List[Dict[str, Any]],
     storage_paths: List[str],
 ) -> List[Dict[str, Any]]:
-    """Inspect all batches for std::bad_alloc, out-of-memory crashes, or allocation exceptions."""
+    """Inspect project batches for std::bad_alloc, out-of-memory crashes, or allocation exceptions."""
     faults: List[Dict[str, Any]] = []
 
+    def _batch_num_id(raw_bid: Any) -> int:
+        try:
+            return int(raw_bid)
+        except (TypeError, ValueError):
+            return -1
+
+    def _iter_task_error_items(raw: Any) -> List[Any]:
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            return [raw] if raw.strip() else []
+        if isinstance(raw, dict):
+            return [raw] if raw else []
+        if isinstance(raw, (list, tuple, set)):
+            return [x for x in raw if x is not None and (not isinstance(x, str) or x.strip())]
+        return [str(raw)] if raw else []
+
+    resolved_rows: List[Tuple[Dict[str, Any], str, str]] = []
+    latest_bid_by_target: Dict[Tuple[str, str], int] = {}
     for b in batches:
+        bpath = b.get("path", "") or ""
+        if _is_maintenance_batch_path(bpath):
+            continue
+        pname, rdir = _resolve_batch_project_target(bpath, storage_paths)
+        target_key = (
+            unicodedata.normalize("NFC", pname).lower(),
+            os.path.normcase(os.path.normpath(rdir)) if rdir else "",
+        )
+        b_state_low = str(b.get("state", "")).lower()
+        bid_num = _batch_num_id(b.get("batch_id"))
+        if b_state_low not in ("pending", "submitted", "queued") and bid_num >= latest_bid_by_target.get(
+            target_key, -1
+        ):
+            latest_bid_by_target[target_key] = bid_num
+        resolved_rows.append((b, pname, rdir))
+
+    for b, pname, rdir in resolved_rows:
         bid = b.get("batch_id")
         bpath = b.get("path", "") or ""
-        pname, rdir = _resolve_batch_project_target(bpath, storage_paths)
         err_by_type = b.get("error_count_by_type") or {}
         last_err = b.get("last_error") or {}
 
@@ -407,11 +648,16 @@ def audit_memory_allocation_faults(
         reasons: List[str] = []
 
         # 1. Cluster Server recorded error types
-        if "out-of-memory" in err_by_type:
-            is_oom = True
-            cnt = err_by_type["out-of-memory"]
-            oom_count += cnt
-            reasons.append(f"{cnt} out-of-memory event(s) recorded by cluster")
+        if isinstance(err_by_type, dict):
+            for err_k, raw_cnt in err_by_type.items():
+                try:
+                    cnt = int(raw_cnt or 0)
+                except (TypeError, ValueError):
+                    cnt = 0
+                if cnt > 0 and _is_oom_error_text(str(err_k)):
+                    is_oom = True
+                    oom_count += cnt
+                    reasons.append(f"{cnt} {err_k} event(s) recorded by cluster")
 
         last_err_msg = str(last_err.get("message", "")) if isinstance(last_err, dict) else str(last_err)
         last_err_type = str(last_err.get("type", "")) if isinstance(last_err, dict) else ""
@@ -420,45 +666,59 @@ def audit_memory_allocation_faults(
             reasons.append(f"Last error: '{last_err_msg}' ({last_err_type})")
 
         # 2. Check task-level error records (both singular 'task' and plural 'tasks' schemas)
-        task_records: List[Dict[str, Any]] = []
-        single_task = b.get("task")
-        if isinstance(single_task, dict):
-            task_records.append(single_task)
-        plural_tasks = b.get("tasks")
-        if isinstance(plural_tasks, list):
-            task_records.extend(t for t in plural_tasks if isinstance(t, dict))
-        for task_rec in task_records:
-            for terr in task_rec.get("errors") or []:
-                if not isinstance(terr, dict):
-                    continue
-                tmsg = str(terr.get("message", ""))
-                ttype = str(terr.get("type", ""))
+        for task_rec in _collect_batch_task_records(b):
+            for terr in _iter_task_error_items(task_rec.get("errors")):
+                if isinstance(terr, dict):
+                    tmsg = str(terr.get("message", ""))
+                    ttype = str(terr.get("type", ""))
+                else:
+                    tmsg = str(terr)
+                    ttype = ""
                 if _is_oom_error_text(tmsg) or _is_oom_error_text(ttype):
                     is_oom = True
                     entry_str = f"Task error: '{tmsg}'"
                     if entry_str not in reasons:
                         reasons.append(entry_str)
 
-        # 3. Check status sidecar for recorded errors
+        # 3. Check status sidecar only for latest/matching batch (avoid cross-batch pollution)
+        target_key = (
+            unicodedata.normalize("NFC", pname).lower(),
+            os.path.normcase(os.path.normpath(rdir)) if rdir else "",
+        )
+        is_latest_for_target = _batch_num_id(bid) == latest_bid_by_target.get(target_key, -1)
+        batch_clean_completed = (
+            str(b.get("state", "")).lower() in ("completed", "done", "finished")
+            and not b.get("failed")
+            and not b.get("aborted")
+            and int(b.get("error_count") or 0) == 0
+        )
         sidecar_dirs = [rdir] if rdir else []
         if not sidecar_dirs:
             rel_parent = os.path.dirname(bpath.replace("\\", "/")).lstrip("/")
             sidecar_dirs = [os.path.normpath(os.path.join(sp, rel_parent)) for sp in storage_paths]
-        for candidate in sidecar_dirs:
-            sidecar_path = os.path.join(candidate, "_autometashape_status.json")
-            if os.path.isfile(sidecar_path):
-                try:
-                    with open(sidecar_path, "r", encoding="utf-8") as sf:
-                        sdata = json.load(sf)
-                    serr = str(sdata.get("error", ""))
-                    if _is_oom_error_text(serr):
-                        is_oom = True
-                        entry_str = f"Sidecar error: {sdata.get('error')}"
-                        if entry_str not in reasons:
-                            reasons.append(entry_str)
-                except Exception:
-                    pass
-                break
+        if is_latest_for_target or not batch_clean_completed:
+            for candidate in sidecar_dirs:
+                sidecar_path = os.path.join(candidate, "_autometashape_status.json")
+                if os.path.isfile(sidecar_path):
+                    try:
+                        with open(sidecar_path, "r", encoding="utf-8") as sf:
+                            sdata = json.load(sf)
+                        sidecar_bid = sdata.get("batch_id")
+                        if sidecar_bid is not None and bid is not None and str(sidecar_bid) != str(bid):
+                            break
+                        if not is_latest_for_target and sidecar_bid is None:
+                            break
+                        if batch_clean_completed and sdata.get("status") == "completed" and sidecar_bid is None:
+                            break
+                        serr = str(sdata.get("error", ""))
+                        if _is_oom_error_text(serr):
+                            is_oom = True
+                            entry_str = f"Sidecar error: {sdata.get('error')}"
+                            if entry_str not in reasons:
+                                reasons.append(entry_str)
+                    except Exception:
+                        pass
+                    break
 
         if is_oom:
             faults.append(
@@ -497,8 +757,29 @@ def execute_audit(
         # 1. Query Workers (supports dict, list, or attr-based RPC returns)
         workers: List[Dict[str, Any]] = normalize_rpc_list_response(client.workerList(), "workers")
 
-        # 2. Query Batches
+        # 2. Query Batches & best-effort enrich completed/errored batches missing inline task metadata
         batches: List[Dict[str, Any]] = normalize_rpc_list_response(client.batchList(), "batches")
+        if hasattr(client, "batchInfo"):
+            for b in batches:
+                bid = b.get("batch_id")
+                bpath = b.get("path", "") or ""
+                if bid is None or _is_maintenance_batch_path(bpath):
+                    continue
+                b_state_low = str(b.get("state", "")).lower()
+                needs_enrich = (
+                    b_state_low in ("completed", "done", "finished", "failed")
+                    or bool(b.get("failed"))
+                    or int(b.get("error_count") or 0) > 0
+                )
+                if needs_enrich and not _collect_batch_task_records(b):
+                    try:
+                        binfo = client.batchInfo(bid)
+                        if isinstance(binfo, dict):
+                            for k, v in binfo.items():
+                                if v is not None and (k not in b or b.get(k) in (None, "", [], {})):
+                                    b[k] = v
+                    except Exception:
+                        pass
     finally:
         if hasattr(client, "disconnect"):
             try:
@@ -532,27 +813,71 @@ def execute_audit(
     ]
     pending_batches = [b for b in batches if str(b.get("state", "")).lower() in ("pending", "submitted", "queued")]
     completed_batches = [b for b in batches if str(b.get("state", "")).lower() in ("completed", "done", "finished")]
+
+    def _batch_has_task_errors(b_rec: Dict[str, Any]) -> bool:
+        for tr in _collect_batch_task_records(b_rec):
+            t_st = str(tr.get("state") or "").lower()
+            raw_errs = tr.get("errors")
+            has_errs = bool(raw_errs.strip()) if isinstance(raw_errs, str) else bool(raw_errs)
+            if t_st in ("failed",) or bool(tr.get("failed")) or has_errs:
+                return True
+        return False
+
     errored_batches = [
         b
         for b in batches
         if not _is_maintenance_batch_path(b.get("path", ""))
         and not b.get("aborted")
-        and (b.get("failed") or int(b.get("error_count") or 0) > 0 or str(b.get("state", "")).lower() == "failed")
+        and (
+            b.get("failed")
+            or int(b.get("error_count") or 0) > 0
+            or str(b.get("state", "")).lower() == "failed"
+            or _batch_has_task_errors(b)
+        )
     ]
 
-    # 5. Deliverable Verification of Completed Photogrammetry Batches (skip internal .cluster/ maintenance batches)
-    deliverable_results: Dict[int, Dict[str, Any]] = {}
+    # 5. Deliverable Verification of Completed Photogrammetry Batches (deduped by project target, latest batch_id wins)
+    deduped_completed: Dict[Tuple[str, str], Tuple[Dict[str, Any], str, str]] = {}
     for b in completed_batches:
         bid = b.get("batch_id")
         bpath = b.get("path", "") or ""
         if _is_maintenance_batch_path(bpath) or b.get("aborted"):
             continue
         pname, rdir = _resolve_batch_project_target(bpath, result_storage_paths)
+        target_key = (
+            unicodedata.normalize("NFC", pname).lower(),
+            os.path.normcase(os.path.normpath(rdir or bpath)),
+        )
+        try:
+            bid_val = int(bid)
+        except (TypeError, ValueError):
+            bid_val = -1
+        prev = deduped_completed.get(target_key)
+        if prev is not None:
+            try:
+                prev_val = int(prev[0].get("batch_id"))
+            except (TypeError, ValueError):
+                prev_val = -1
+            if bid_val < prev_val:
+                continue
+        deduped_completed[target_key] = (b, pname, rdir)
+
+    deliverable_results: Dict[int, Dict[str, Any]] = {}
+    for b, pname, rdir in deduped_completed.values():
+        bid = b.get("batch_id")
+        bpath = b.get("path", "") or ""
+        batch_has_err = bool(b.get("failed") or int(b.get("error_count") or 0) > 0 or _batch_has_task_errors(b))
         if rdir:
-            res = verify_deliverables(rdir, pname)
-            if bid in oom_batch_ids:
+            expected_assets = _infer_expected_assets_from_batch(b, rdir, pname)
+            res = verify_deliverables(rdir, pname, expected_assets=expected_assets or None)
+            if bid in oom_batch_ids or batch_has_err:
                 res["intact"] = False
-                res["oom_fault"] = True
+                if bid in oom_batch_ids:
+                    res["oom_fault"] = True
+                if batch_has_err and "reason" not in res:
+                    res["reason"] = (
+                        f"Batch #{bid} completed with execution errors (error_count={b.get('error_count', 0)})"
+                    )
             res.setdefault("project", pname)
             res.setdefault("path", rdir)
             deliverable_results[bid] = res
@@ -748,9 +1073,7 @@ def export_dashboard_telemetry(audit_data: Dict[str, Any], output_path: str) -> 
         uid = f"batch-{bid}"
         seen_ids.add(uid)
         intact = bool(d.get("intact"))
-        psx_path = (
-            os.path.join(ppath, f"{pname}.psx") if ppath and not ppath.lower().endswith(".psx") else ppath
-        )
+        psx_path = os.path.join(ppath, f"{pname}.psx") if ppath and not ppath.lower().endswith(".psx") else ppath
         source_path = str(d.get("source_path") or "")
         entries.append(
             {
@@ -850,10 +1173,12 @@ def main() -> int:
         ms_exe = find_metashape_path()
         if ms_exe and os.path.isfile(ms_exe):
             cmd = [ms_exe]
+            env = os.environ.copy()
             if sys.platform.startswith("linux"):
                 cmd.extend(["-platform", "offscreen"])
+                env.setdefault("QT_QPA_PLATFORM", "offscreen")
             cmd.extend(["-r", os.path.abspath(__file__), "--no-reexec"] + sys.argv[1:])
-            res = subprocess.run(cmd)
+            res = subprocess.run(cmd, env=env)
             return res.returncode
         print("[ERROR] Agisoft Metashape Pro executable not found. Cannot run cluster monitor.", file=sys.stderr)
         return 1

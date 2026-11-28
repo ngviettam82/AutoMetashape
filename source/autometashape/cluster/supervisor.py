@@ -40,7 +40,6 @@ from autometashape.cluster.hardware import (
     extract_unc_root,
     find_metashape_path,
     format_host_port,
-    get_local_hostname,
     is_healthy_online_worker,
     normalize_rpc_list_response,
     split_host_port,
@@ -52,7 +51,6 @@ from autometashape.cluster.orchestrator import (
     safe_create_cluster_batch,
 )
 from autometashape.cluster.staging import get_optimal_local_scratch_dir
-from autometashape.core.telemetry import SUPPORTED_IMAGE_EXTS, _is_supported_image_file
 from autometashape.core.verification import verify_project_deliverables
 from autometashape.ipc.protocol import configure_utf8_stdio
 
@@ -421,6 +419,7 @@ class ClusterSupervisor:
             else:
                 eligible_jobs.append(job)
 
+        completed_job_ids: set[int] = set()
         if eligible_jobs and not (self.stop_on_failure and any(j.status == "PAUSED_LOW_DISK" for j in self.queue)):
 
             def _worker_wrapper(job: QueueJob) -> QueueJob:
@@ -463,7 +462,6 @@ class ClusterSupervisor:
                 return job
 
             pool_size = max(1, min(len(eligible_jobs), max_workers))
-            completed_job_ids: set[int] = set()
             with concurrent.futures.ThreadPoolExecutor(max_workers=pool_size) as executor:
                 future_to_job = {executor.submit(_worker_wrapper, job): job for job in eligible_jobs}
                 for future in concurrent.futures.as_completed(future_to_job):
@@ -480,7 +478,7 @@ class ClusterSupervisor:
 
         # Collect any unexecuted pending jobs (by object identity so duplicate names aren't dropped)
         for job in self.queue:
-            if id(job) not in completed_job_ids:
+            if id(job) not in completed_job_ids and job.status == "PENDING":
                 results.append(job.to_dict())
 
         passed_count = sum(1 for r in results if r["status"] == "COMPLETED")
@@ -541,7 +539,7 @@ class ClusterSupervisor:
                 paused_names = [
                     str(w.get("hostname", w.get("worker_id")))
                     for w in w_list
-                    if w.get("paused", False) and str(w.get("state", "")).lower() != "offline"
+                    if w.get("paused", False) and is_healthy_online_worker(w)
                 ]
                 if paused_names:
                     print(
@@ -618,7 +616,7 @@ class ClusterSupervisor:
                         forward_kwargs.setdefault("crop_method", None)
                         forward_kwargs.setdefault("depth_filtering", None)
 
-                    net_task, rel_script, status_file = build_monolithic_runscript_task(
+                    net_task, _rel_script, status_file = build_monolithic_runscript_task(
                         images_dir=job.images_dir,
                         output_dir=job.output_dir,
                         project_name=job.project_name,
@@ -635,7 +633,7 @@ class ClusterSupervisor:
                         rel_psx,
                         [net_task],
                         worker_limit=1,
-                        force_fresh=False,
+                        force_fresh=bool(job.extra_args.get("force_fresh", False)),
                         shared_root=net_path or "",
                         ticket_project_name=job.project_name,
                         ticket_rel_output_dir=rel_out_dir,
@@ -669,6 +667,7 @@ class ClusterSupervisor:
 
             while active_batches:
                 time.sleep(poll_interval)
+                reconnected_this_tick = False
                 for batch_id in list(active_batches.keys()):
                     job = active_batches[batch_id]
                     try:
@@ -682,6 +681,17 @@ class ClusterSupervisor:
                             file=sys.stderr,
                             flush=True,
                         )
+                        if err_streak in (3, 6, 9) and not reconnected_this_tick:
+                            reconnected_this_tick = True
+                            try:
+                                if hasattr(net_client, "disconnect"):
+                                    net_client.disconnect()
+                            except Exception:
+                                pass
+                            try:
+                                connect_network_client(net_client, net_host, int(net_port))
+                            except Exception:
+                                pass
                         if err_streak >= 10:
                             job.status = "FAILED"
                             job.error_message = f"Lost cluster server connection polling batch #{batch_id}: {e_poll}"
@@ -895,9 +905,7 @@ def discover_dataset_projects(
             entry_l = entry.lower()
             if entry_l.endswith(".files"):
                 continue
-            if not include_all_folders and (
-                entry_l in excluded_names or entry_l.startswith(excluded_prefixes)
-            ):
+            if not include_all_folders and (entry_l in excluded_names or entry_l.startswith(excluded_prefixes)):
                 if _dir_contains_images(full_p):
                     print(
                         f"  [Supervisor Notice] Skipped folder '{entry}' matching default exclusion pattern "
@@ -1098,10 +1106,12 @@ def main() -> int:
                 os.path.abspath(sys.argv[0]) if sys.argv and os.path.isfile(sys.argv[0]) else os.path.abspath(__file__)
             )
             cmd = [ms_exe]
+            env = os.environ.copy()
             if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
                 cmd.extend(["-platform", "offscreen"])
+                env.setdefault("QT_QPA_PLATFORM", "offscreen")
             cmd.extend(["-r", entry_script, "--no-reexec"] + sys.argv[1:])
-            res = subprocess.run(cmd)
+            res = subprocess.run(cmd, env=env)
             return res.returncode
         print(
             "[ERROR] Agisoft Metashape Pro executable not found. Run via 'metashape.exe -r'.",

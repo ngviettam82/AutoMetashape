@@ -639,9 +639,7 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
                         )
                     except TypeError:
                         try:
-                            cu.cleanup_scratch_locks(
-                                target_dir=target_dir, root_path=root_path, worker_pid=proc_pid
-                            )
+                            cu.cleanup_scratch_locks(target_dir=target_dir, root_path=root_path, worker_pid=proc_pid)
                         except TypeError:
                             cu.cleanup_scratch_locks(target_dir=target_dir, root_path=root_path)
 

@@ -108,12 +108,16 @@ def _mirror_target_lock(target_dir: str, timeout_s: float = 60.0):
                 if owner_pid > 0 and owner_pid != os.getpid() and not _is_pid_alive(owner_pid):
                     os.remove(lock_path)
                     continue
+                if owner_pid == 0 and (time.time() - os.path.getmtime(lock_path)) > max(10.0, float(timeout_s)):
+                    os.remove(lock_path)
+                    continue
             except OSError:
                 pass
             time.sleep(0.2)
         except OSError:
-            acquired_fd = None
-            break
+            raise
+    if acquired_fd is None:
+        raise TimeoutError(f"Timed out acquiring mirror target lock for '{abs_dir}' after {timeout_s:.1f}s")
     try:
         yield
     finally:
@@ -549,6 +553,22 @@ if not written:
 """
 
 
+def _normalize_repo_url(url: str) -> str:
+    """Normalize repository URL casing and trailing slash for reliable payload provenance matching."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+
+        sp = urlsplit(raw)
+        if sp.scheme and sp.netloc:
+            return urlunsplit((sp.scheme.lower(), sp.netloc.lower(), sp.path.rstrip("/"), sp.query, ""))
+    except Exception:
+        pass
+    return raw.rstrip("/")
+
+
 def stage_cluster_update_payload(
     shared_root: str,
     repo_url: str = DEFAULT_REPO_ARCHIVE_URL,
@@ -565,6 +585,7 @@ def stage_cluster_update_payload(
     os.makedirs(cluster_dir, exist_ok=True)
     payload_zip = os.path.join(cluster_dir, "update_payload.zip")
     payload_meta = os.path.join(cluster_dir, "update_payload.meta.json")
+    norm_target_url = _normalize_repo_url(repo_url)
 
     # Reuse cache only when not force-refreshing, repo_url matches, and 0 <= age < 300s
     needs_download = True
@@ -575,11 +596,8 @@ def stage_cluster_update_payload(
             if os.path.isfile(payload_meta):
                 with open(payload_meta, "r", encoding="utf-8") as mf:
                     cached_url = str((json.load(mf) or {}).get("repo_url", ""))
-            if (
-                0.0 <= age < 300.0
-                and os.path.getsize(payload_zip) > 1024
-                and (not cached_url or cached_url == repo_url)
-            ):
+            is_fresh = 0.0 <= age < 300.0 and os.path.getsize(payload_zip) > 1024
+            if is_fresh and _normalize_repo_url(cached_url) == norm_target_url:
                 needs_download = False
         except Exception:
             pass
@@ -599,7 +617,17 @@ def stage_cluster_update_payload(
                 if bad is not None:
                     raise zipfile.BadZipFile(f"Corrupt entry in archive: {bad}")
             payload_sha = _sha256_file(tmp_zip)
-            os.replace(tmp_zip, payload_zip)
+            for _delay in (0.2, 0.5, 0.0):
+                try:
+                    os.replace(tmp_zip, payload_zip)
+                    break
+                except OSError as _rep_err:
+                    is_win_lock = getattr(_rep_err, "winerror", None) in (5, 32) or isinstance(
+                        _rep_err, PermissionError
+                    )
+                    if (not is_win_lock) or _delay <= 0.0:
+                        raise
+                    time.sleep(_delay)
             tmp_meta = f"{payload_meta}.tmp.{os.getpid()}"
             try:
                 with open(tmp_meta, "w", encoding="utf-8") as mf:
@@ -608,7 +636,17 @@ def stage_cluster_update_payload(
                         mf,
                         indent=2,
                     )
-                os.replace(tmp_meta, payload_meta)
+                for _delay in (0.2, 0.5, 0.0):
+                    try:
+                        os.replace(tmp_meta, payload_meta)
+                        break
+                    except OSError as _rep_err:
+                        is_win_lock = getattr(_rep_err, "winerror", None) in (5, 32) or isinstance(
+                            _rep_err, PermissionError
+                        )
+                        if (not is_win_lock) or _delay <= 0.0:
+                            raise
+                        time.sleep(_delay)
             except OSError:
                 if os.path.isfile(tmp_meta):
                     try:
@@ -626,16 +664,16 @@ def stage_cluster_update_payload(
                     os.remove(tmp_zip)
                 except OSError:
                     pass
-            # Do not serve a stale/mismatched cached ZIP when an explicit refresh failed
-            if force_refresh:
+            # Do not serve a stale, un-provenanced, or mismatched cached ZIP when a refresh failed
+            if force_refresh or not os.path.isfile(payload_meta):
                 return ""
-            if os.path.isfile(payload_meta):
-                try:
-                    with open(payload_meta, "r", encoding="utf-8") as mf:
-                        if str((json.load(mf) or {}).get("repo_url", "")) != repo_url:
-                            return ""
-                except Exception:
+            try:
+                with open(payload_meta, "r", encoding="utf-8") as mf:
+                    meta_url = str((json.load(mf) or {}).get("repo_url", ""))
+                if _normalize_repo_url(meta_url) != norm_target_url:
                     return ""
+            except Exception:
+                return ""
 
     return payload_zip if os.path.isfile(payload_zip) else ""
 
@@ -720,13 +758,25 @@ def list_online_workers(client) -> list[dict]:
 
 
 def _extract_host_ip(hostaddr: str) -> str:
-    """Extract host/IP portion from 'host:port' (or '[ipv6]:port') string."""
+    """Extract canonical host/IP portion from 'host:port', '[ipv6]:port', or bare IPv4/IPv6 string."""
     raw = str(hostaddr or "").strip()
     if not raw:
         return ""
     if raw.startswith("[") and "]" in raw:
-        return raw[1 : raw.index("]")].strip().lower()
-    return raw.rsplit(":", 1)[0].strip().lower() if ":" in raw else raw.lower()
+        inner = raw[1 : raw.index("]")].strip()
+        try:
+            return str(ipaddress.ip_address(inner)).lower()
+        except ValueError:
+            return inner.lower()
+    try:
+        return str(ipaddress.ip_address(raw)).lower()
+    except ValueError:
+        pass
+    if raw.count(":") == 1:
+        host_p, port_s = raw.rsplit(":", 1)
+        if port_s.isdigit() and 1 <= int(port_s) <= 65535:
+            return host_p.strip().lower()
+    return raw.lower()
 
 
 def update_remote_worker(
@@ -842,11 +892,15 @@ def update_remote_worker(
                     bid = b.get("batch_id")
                     try:
                         binfo = client.batchInfo(bid)
-                        if isinstance(binfo, dict) and any(
-                            isinstance(t, dict) and t.get("worker_id") == wid for t in binfo.get("tasks", [])
-                        ):
-                            target_bid = bid
-                            break
+                        if isinstance(binfo, dict):
+                            b_tasks: list[dict] = []
+                            if isinstance(binfo.get("task"), dict):
+                                b_tasks.append(binfo["task"])
+                            if isinstance(binfo.get("tasks"), list):
+                                b_tasks.extend(t for t in binfo["tasks"] if isinstance(t, dict))
+                            if any(t.get("worker_id") == wid for t in b_tasks):
+                                target_bid = bid
+                                break
                     except Exception:
                         pass
             if target_bid is None and len(active_inprog) == 1:
@@ -1087,9 +1141,7 @@ def update_remote_worker(
         # mirror code with Git-parity, and re-execute fresh process image (including GPU probe).
         if restart:
             try:
-                pre_restart_ids = {
-                    w.get("worker_id") for w in current_fleet if w.get("worker_id") is not None
-                }
+                pre_restart_ids = {w.get("worker_id") for w in current_fleet if w.get("worker_id") is not None}
                 if wid is not None:
                     pre_restart_ids.add(wid)
                 client.quitWorker(wid)

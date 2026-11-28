@@ -72,7 +72,7 @@ def get_default_config_path(
             if has_user and has_local:
                 try:
                     # Prefer user override when repo checkout is read-only or user config is newer
-                    if not os.access(repo_root, os.W_OK) or os.path.getmtime(user_conf) > os.path.getmtime(local_conf):
+                    if not _is_dir_writable(repo_root) or os.path.getmtime(user_conf) > os.path.getmtime(local_conf):
                         return user_conf
                 except OSError:
                     return user_conf

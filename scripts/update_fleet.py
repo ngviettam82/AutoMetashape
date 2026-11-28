@@ -29,7 +29,7 @@ except ImportError:
 
 from autometashape.cluster.abort import _split_host_port
 from autometashape.cluster.config import load_cluster_config
-from autometashape.cluster.hardware import find_metashape_path, get_primary_lan_ip
+from autometashape.cluster.hardware import find_metashape_path, format_host_port, get_primary_lan_ip
 from autometashape.cluster.updater import (
     DEFAULT_REPO_ARCHIVE_URL,
     _extract_host_ip,
@@ -126,10 +126,12 @@ def main() -> int:
             print("[FATAL ERROR] Agisoft Metashape Professional binary not found.", file=sys.stderr)
             return 1
         cmd = [ms_exe]
-        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+        env = os.environ.copy()
+        if sys.platform.startswith("linux") and not env.get("DISPLAY"):
             cmd.extend(["-platform", "offscreen"])
+            env.setdefault("QT_QPA_PLATFORM", "offscreen")
         cmd.extend(["-r", os.path.abspath(__file__), "--no-reexec"] + sys.argv[1:])
-        proc = subprocess.run(cmd)
+        proc = subprocess.run(cmd, env=env)
         return proc.returncode
     if Metashape is None:
         print("[FATAL ERROR] Metashape Python module is unavailable in this runtime.", file=sys.stderr)
@@ -146,7 +148,7 @@ def main() -> int:
             srv_ip, srv_port = (lan_ip if lan_ip != "127.0.0.1" else "127.0.0.1"), 5840
     else:
         srv_ip, srv_port = _split_host_port(raw_host, 5840)
-    host = f"[{srv_ip}]:{srv_port}" if ":" in srv_ip else f"{srv_ip}:{srv_port}"
+    host = format_host_port(srv_ip, srv_port)
 
     print("=" * 72)
     print("  AutoMetashape Autonomous Worker Fleet Remote Updater")

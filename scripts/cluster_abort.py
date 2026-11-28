@@ -33,7 +33,7 @@ from autometashape.cluster.config import (
     DEFAULT_WORKER_CONFIG_FILENAME,
     load_cluster_config,
 )
-from autometashape.cluster.hardware import get_primary_lan_ip
+from autometashape.cluster.hardware import format_host_port, get_primary_lan_ip
 from autometashape.ipc.protocol import configure_utf8_stdio
 
 
@@ -91,10 +91,12 @@ def main() -> int:
         ms_exe = find_metashape_path()
         if ms_exe and os.path.isfile(ms_exe):
             cmd = [ms_exe]
-            if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+            env = os.environ.copy()
+            if sys.platform.startswith("linux") and not env.get("DISPLAY"):
                 cmd.extend(["-platform", "offscreen"])
+                env.setdefault("QT_QPA_PLATFORM", "offscreen")
             cmd.extend(["-r", os.path.abspath(__file__), "--no-reexec"] + sys.argv[1:])
-            res = subprocess.run(cmd)
+            res = subprocess.run(cmd, env=env)
             return res.returncode
 
     # Resolve coordinator host & shared root (check CLI -> env -> server_config -> worker_config)
@@ -102,13 +104,13 @@ def main() -> int:
     raw_server = args.server.strip()
     if raw_server:
         srv_ip, srv_port = _split_host_port(raw_server, 5840)
-        server_host = f"[{srv_ip}]:{srv_port}" if ":" in srv_ip else f"{srv_ip}:{srv_port}"
+        server_host = format_host_port(srv_ip, srv_port)
     elif server_cfg.get("host") and server_cfg.get("host") != "0.0.0.0":
         srv_ip, srv_port = _split_host_port(str(server_cfg["host"]), int(server_cfg.get("port", 5840) or 5840))
-        server_host = f"[{srv_ip}]:{srv_port}" if ":" in srv_ip else f"{srv_ip}:{srv_port}"
+        server_host = format_host_port(srv_ip, srv_port)
     else:
         lan_ip = get_primary_lan_ip()
-        server_host = f"{lan_ip}:5840"
+        server_host = format_host_port(lan_ip, 5840)
 
     shared_root = args.root.strip()
     if not shared_root:

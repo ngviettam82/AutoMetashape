@@ -165,7 +165,11 @@ def cmd_list(client: Any, state_filter: str, shared_root: str = "") -> int:
 
     if state_filter != "all":
         if state_filter == "running":
-            batches = [b for b in batches if str(b.get("state", "")).lower() in ("inprogress", "running")]
+            batches = [
+                b
+                for b in batches
+                if str(b.get("state", "")).lower() in ("inprogress", "running") and not b.get("aborted")
+            ]
         elif state_filter == "pending":
             batches = [b for b in batches if str(b.get("state", "")).lower() in ("pending", "submitted", "queued")]
         elif state_filter == "completed":
@@ -180,6 +184,10 @@ def cmd_list(client: Any, state_filter: str, shared_root: str = "") -> int:
         state = str(b.get("state") or "unknown")
         if b.get("paused"):
             state = f"{state} (paused)"
+        if b.get("aborted"):
+            state = f"{state} (aborted)"
+        elif b.get("failed"):
+            state = f"{state} (failed)"
         path = str(b.get("path") or "")
         canon = resolve_batch_canonical_path(path, eff_root) if eff_root else path
         display_path = f"{path} -> {canon}" if (canon and canon != path) else path
@@ -358,10 +366,12 @@ def main() -> int:
         ms_exe = find_metashape_path()
         if ms_exe and os.path.isfile(ms_exe):
             cmd = [ms_exe]
+            env = os.environ.copy()
             if sys.platform.startswith("linux"):
                 cmd.extend(["-platform", "offscreen"])
+                env.setdefault("QT_QPA_PLATFORM", "offscreen")
             cmd.extend(["-r", os.path.abspath(__file__), "--no-reexec"] + sys.argv[1:])
-            res = subprocess.run(cmd)
+            res = subprocess.run(cmd, env=env)
             return res.returncode
         print("[ERROR] Agisoft Metashape Pro executable not found. Cannot manage cluster queue.", file=sys.stderr)
         return 1

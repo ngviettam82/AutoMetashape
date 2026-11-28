@@ -189,8 +189,9 @@ def _is_broadcast_already_acked(
     resolved_node: str,
     sig_data: Dict[str, Any],
     sig_mtime: Optional[float] = None,
+    match_mtime: bool = True,
 ) -> bool:
-    """Check whether this node already acknowledged a broadcast signal via signal_id or ack mtime."""
+    """Check whether this node already acknowledged a signal via signal_id (or broadcast ack mtime)."""
     if not aborts_dir or not resolved_node or resolved_node == "unknown":
         return False
     sig_id = str(sig_data.get("signal_id") or "").strip()
@@ -211,7 +212,7 @@ def _is_broadcast_already_acked(
                     return True
         except Exception:
             pass
-        if not sig_id and sig_mtime is not None:
+        if match_mtime and not sig_id and sig_mtime is not None:
             try:
                 if os.path.getmtime(ack_path) >= sig_mtime:
                     return True
@@ -226,10 +227,16 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     if sys.platform == "win32":
         try:
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
             handle = kernel32.OpenProcess(0x1000, False, int(pid))
             if not handle:
-                return False
+                return int(ctypes.get_last_error()) == 5
             try:
                 exit_code = ctypes.c_uint32()
                 if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
@@ -592,6 +599,35 @@ def cleanup_scratch_locks(
                         continue
                     if low_f == "lock" or low_f.endswith(".lock"):
                         lock_path = os.path.join(norm_root, f)
+                        if sys.platform != "win32":
+                            try:
+                                import errno as _errno
+                                import fcntl as _fcntl
+
+                                _opened_rw = True
+                                try:
+                                    _fd = os.open(lock_path, os.O_RDWR)
+                                except OSError as _oerr:
+                                    if getattr(_oerr, "errno", None) in (_errno.EACCES, _errno.EPERM, _errno.EROFS):
+                                        _fd = os.open(lock_path, os.O_RDONLY)
+                                        _opened_rw = False
+                                    else:
+                                        raise
+                                try:
+                                    _fcntl.flock(_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                                    if _opened_rw and hasattr(_fcntl, "lockf"):
+                                        _fcntl.lockf(_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                                except (BlockingIOError, OSError):
+                                    continue
+                                finally:
+                                    try:
+                                        os.close(_fd)
+                                    except OSError:
+                                        pass
+                            except ImportError:
+                                pass
+                            except OSError:
+                                continue
                         try:
                             os.remove(lock_path)
                             removed_locks.append(lock_path)
@@ -629,20 +665,79 @@ def check_abort_signal(
             file_aliases.append(n)
 
     temp_dir = tempfile.gettempdir()
-    aborts_dir = os.path.join(root_path, ".cluster", ABORT_DIR_NAME) if root_path and os.path.isdir(root_path) else ""
 
-    # 1. Fast local checks (Zero network I/O)
-    candidates: List[str] = []
+    def _scan_signal_candidates(cand_paths: List[str], check_ack: bool = True) -> Optional[Dict[str, Any]]:
+        for flag_path in cand_paths:
+            if not os.path.isfile(flag_path):
+                continue
+            is_broadcast = os.path.basename(flag_path).lower() == "all.abort"
+            try:
+                sig_mtime = os.path.getmtime(flag_path)
+            except OSError:
+                sig_mtime = None
+            try:
+                with open(flag_path, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+                data: Dict[str, Any] = {}
+                if content:
+                    try:
+                        parsed = json.loads(content)
+                        if isinstance(parsed, dict):
+                            data = parsed
+                    except Exception:
+                        data = {"action": "abort_and_restart", "raw_content": content}
+                else:
+                    data = {"action": "abort_and_restart"}
+
+                if _is_signal_expired(data):
+                    continue
+
+                if check_ack and _is_broadcast_already_acked(
+                    os.path.dirname(flag_path),
+                    resolved_node,
+                    data,
+                    sig_mtime=sig_mtime,
+                    match_mtime=is_broadcast,
+                ):
+                    continue
+
+                # Guard against wrong-node execution: if a signal specifies a target node_name, verify it matches us
+                sig_target = str(data.get("node_name") or "").strip().lower()
+                if (
+                    sig_target
+                    and sig_target not in ("all", "unknown")
+                    and resolved_node != "unknown"
+                    and not _hostnames_match(sig_target, resolved_node)
+                ):
+                    continue
+
+                data["_signal_path"] = flag_path
+                if is_broadcast or sig_target in ("", "all", "unknown"):
+                    if resolved_node and resolved_node != "unknown":
+                        data["_target_node"] = sig_target or ("all" if is_broadcast else "")
+                        data["node_name"] = resolved_node
+                data.setdefault("node_name", resolved_node)
+                data.setdefault("batch_id", "unknown")
+                return data
+            except Exception:
+                continue
+        return None
+
+    # 1. Fast local checks FIRST (Zero network I/O before checking root_path/aborts_dir)
+    local_candidates: List[str] = []
     if target_dir:
-        candidates.append(os.path.join(target_dir, ABORT_SIGNAL_FILENAME))
-    candidates.append(os.path.join(temp_dir, ABORT_SIGNAL_FILENAME))
+        local_candidates.append(os.path.join(target_dir, ABORT_SIGNAL_FILENAME))
+    local_candidates.append(os.path.join(temp_dir, ABORT_SIGNAL_FILENAME))
     for alias in file_aliases:
-        candidates.append(os.path.join(temp_dir, f"{ABORT_SIGNAL_FILENAME}_{alias}"))
+        local_candidates.append(os.path.join(temp_dir, f"{ABORT_SIGNAL_FILENAME}_{alias}"))
+    local_hit = _scan_signal_candidates(local_candidates, check_ack=False)
+    if local_hit is not None:
+        return local_hit
 
     # 2. UNC Direct per-node file checks (exact aliases, then FQDN/short-name matches, then all.abort)
+    aborts_dir = os.path.join(root_path, ".cluster", ABORT_DIR_NAME) if root_path and os.path.isdir(root_path) else ""
     if aborts_dir and os.path.isdir(aborts_dir):
-        for alias in file_aliases:
-            candidates.append(os.path.join(aborts_dir, f"{alias}.abort"))
+        unc_candidates: List[str] = [os.path.join(aborts_dir, f"{alias}.abort") for alias in file_aliases]
         try:
             for fname in sorted(os.listdir(aborts_dir)):
                 low_f = fname.lower()
@@ -651,62 +746,14 @@ def check_abort_signal(
                 stem = low_f[:-6]
                 if resolved_node != "unknown" and _hostnames_match(stem, resolved_node):
                     cand = os.path.join(aborts_dir, fname)
-                    if cand not in candidates:
-                        candidates.append(cand)
+                    if cand not in unc_candidates:
+                        unc_candidates.append(cand)
         except OSError:
             pass
-        candidates.append(os.path.join(aborts_dir, "all.abort"))
-
-    for flag_path in candidates:
-        if not os.path.isfile(flag_path):
-            continue
-        is_broadcast = os.path.basename(flag_path).lower() == "all.abort"
-        try:
-            sig_mtime = os.path.getmtime(flag_path)
-        except OSError:
-            sig_mtime = None
-        try:
-            with open(flag_path, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-            data: Dict[str, Any] = {}
-            if content:
-                try:
-                    parsed = json.loads(content)
-                    if isinstance(parsed, dict):
-                        data = parsed
-                except Exception:
-                    data = {"action": "abort_and_restart", "raw_content": content}
-            else:
-                data = {"action": "abort_and_restart"}
-
-            if _is_signal_expired(data):
-                continue
-
-            if is_broadcast and _is_broadcast_already_acked(
-                os.path.dirname(flag_path), resolved_node, data, sig_mtime=sig_mtime
-            ):
-                continue
-
-            # Guard against wrong-node execution: if a signal specifies a target node_name, verify it matches us
-            sig_target = str(data.get("node_name") or "").strip().lower()
-            if (
-                sig_target
-                and sig_target not in ("all", "unknown")
-                and resolved_node != "unknown"
-                and not _hostnames_match(sig_target, resolved_node)
-            ):
-                continue
-
-            data["_signal_path"] = flag_path
-            if is_broadcast or sig_target in ("", "all", "unknown"):
-                if resolved_node and resolved_node != "unknown":
-                    data["_target_node"] = sig_target or ("all" if is_broadcast else "")
-                    data["node_name"] = resolved_node
-            data.setdefault("node_name", resolved_node)
-            data.setdefault("batch_id", "unknown")
-            return data
-        except Exception:
-            continue
+        unc_candidates.append(os.path.join(aborts_dir, "all.abort"))
+        unc_hit = _scan_signal_candidates(unc_candidates)
+        if unc_hit is not None:
+            return unc_hit
 
     # 3. Fallback: Shared aggregate json (Only read if no direct signal file was found)
     if root_path and os.path.isdir(root_path):
@@ -718,37 +765,41 @@ def check_abort_signal(
                     data = json.load(f)
                 if isinstance(data, dict):
                     signals_sub = data.get("signals") if isinstance(data.get("signals"), dict) else None
-                    matched_key: Optional[str] = None
-                    entry: Any = None
+                    candidates: List[tuple[str, Dict[str, Any]]] = []
+                    seen_cands: set[str] = set()
                     for cand_key in [*node_aliases, "all"]:
-                        if isinstance(data.get(cand_key), dict):
-                            entry = data[cand_key]
-                            matched_key = cand_key
-                            break
-                        if signals_sub and isinstance(signals_sub.get(cand_key), dict):
-                            entry = signals_sub[cand_key]
-                            matched_key = cand_key
-                            break
-                    if entry is None and resolved_node != "unknown":
+                        if isinstance(data.get(cand_key), dict) and cand_key not in seen_cands:
+                            candidates.append((cand_key, data[cand_key]))
+                            seen_cands.add(cand_key)
+                        if signals_sub and isinstance(signals_sub.get(cand_key), dict) and cand_key not in seen_cands:
+                            candidates.append((cand_key, signals_sub[cand_key]))
+                            seen_cands.add(cand_key)
+                    if resolved_node != "unknown":
                         for k_scan, v_scan in data.items():
                             is_host_entry = isinstance(v_scan, dict) and k_scan != "signals"
-                            if is_host_entry and _hostnames_match(k_scan, resolved_node):
-                                entry = v_scan
-                                matched_key = k_scan
-                                break
-                        if entry is None and signals_sub:
+                            if is_host_entry and k_scan not in seen_cands and _hostnames_match(k_scan, resolved_node):
+                                candidates.append((k_scan, v_scan))
+                                seen_cands.add(k_scan)
+                        if signals_sub:
                             for k_scan, v_scan in signals_sub.items():
-                                if isinstance(v_scan, dict) and _hostnames_match(k_scan, resolved_node):
-                                    entry = v_scan
-                                    matched_key = k_scan
-                                    break
-                    if isinstance(entry, dict) and matched_key is not None:
+                                if (
+                                    isinstance(v_scan, dict)
+                                    and k_scan not in seen_cands
+                                    and _hostnames_match(k_scan, resolved_node)
+                                ):
+                                    candidates.append((k_scan, v_scan))
+                                    seen_cands.add(k_scan)
+                    for matched_key, entry in candidates:
                         if _is_signal_expired(entry):
-                            return None
-                        if matched_key == "all" and _is_broadcast_already_acked(
-                            aborts_dir, resolved_node, entry, sig_mtime=json_mtime
+                            continue
+                        if _is_broadcast_already_acked(
+                            aborts_dir,
+                            resolved_node,
+                            entry,
+                            sig_mtime=json_mtime,
+                            match_mtime=(matched_key == "all"),
                         ):
-                            return None
+                            continue
                         entry_copy = dict(entry)
                         entry_copy["_signal_path"] = json_sig
                         entry_copy["_json_key"] = matched_key
@@ -971,6 +1022,7 @@ def dispatch_abort_signal(
                 except OSError:
                     pass
 
+        sig_path = os.path.join(aborts_dir, f"{safe_file_node}.abort")
         agg_path = os.path.join(shared_root, ".cluster", ABORT_SIGNALS_JSON)
         try:
             agg_data: Dict[str, Any] = {}
@@ -996,7 +1048,6 @@ def dispatch_abort_signal(
         except Exception:
             pass
 
-        sig_path = os.path.join(aborts_dir, f"{safe_file_node}.abort")
         _atomic_write_json(sig_path, payload)
         return sig_path
 
@@ -1149,7 +1200,8 @@ def abort_remote_worker(
         if client is not None and hasattr(client, "workerList"):
             try:
                 for w in normalize_rpc_list_response(client.workerList(), "workers"):
-                    if not is_healthy_online_worker(w):
+                    w_state = str(w.get("state", "")).strip().lower()
+                    if w_state in ("offline", "disconnected"):
                         continue
                     w_hname = str(w.get("hostname", "")).strip().lower()
                     if is_broadcast_abort or _hostnames_match(w_hname, clean_node):

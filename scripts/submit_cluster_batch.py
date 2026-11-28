@@ -16,6 +16,7 @@ import argparse
 import os
 import subprocess
 import sys
+import unicodedata
 from typing import Any, List, Optional
 
 try:
@@ -42,7 +43,12 @@ from autometashape.cluster.dual_share import (
     resolve_result_network_root,
     validate_dual_share_topology,
 )
-from autometashape.cluster.hardware import extract_unc_root, find_metashape_path, get_primary_lan_ip
+from autometashape.cluster.hardware import (
+    extract_unc_root,
+    find_metashape_path,
+    format_host_port,
+    get_primary_lan_ip,
+)
 from autometashape.cluster.orchestrator import (
     _find_blocking_batch_id,
     _norm_cluster_path,
@@ -247,12 +253,13 @@ def find_photos_in_directory(images_dir: str, exclude_folders: str = "") -> List
     photos: List[str] = []
     if not os.path.isdir(images_dir):
         return photos
-    excl_pats = parse_exclude_folder_patterns(exclude_folders)
+    excl_pats = [unicodedata.normalize("NFC", p).lower() for p in parse_exclude_folder_patterns(exclude_folders)]
     for root, dirs, files in os.walk(images_dir):
         dirs[:] = [
             d
             for d in dirs
-            if not _is_ignored_survey_dir(d) and not any(p in d.lower() for p in excl_pats)
+            if not _is_ignored_survey_dir(d)
+            and not any(p in unicodedata.normalize("NFC", d).lower() for p in excl_pats)
         ]
         for f in sorted(files):
             if _is_supported_image_file(f):
@@ -264,16 +271,16 @@ def resolve_server_address(cli_server: str) -> str:
     """Dynamically determine server host and port without hardcoded IPs."""
     if cli_server.strip():
         host, port = _split_host_port(cli_server.strip(), 5840)
-        return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        return format_host_port(host, port)
 
     cfg = load_cluster_config(filename=DEFAULT_SERVER_CONFIG_FILENAME)
     if cfg.get("host") and cfg.get("host") != "0.0.0.0":
         host, port = _split_host_port(str(cfg["host"]), int(cfg.get("port", 5840) or 5840))
-        return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        return format_host_port(host, port)
 
     lan_ip = get_primary_lan_ip()
     if lan_ip and lan_ip != "127.0.0.1":
-        return f"{lan_ip}:5840"
+        return format_host_port(lan_ip, 5840)
 
     return "127.0.0.1:5840"
 
@@ -446,6 +453,8 @@ def submit_batch(
                     flush=True,
                 )
 
+                clear_stale_project_lock(resolved_root, rel_psx)
+
                 chunk = doc.addChunk()
                 chunk.label = "Production_Reconstruction"
 
@@ -556,10 +565,12 @@ def main() -> int:
         ms_exe = find_metashape_path()
         if ms_exe and os.path.isfile(ms_exe):
             cmd = [ms_exe]
-            if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+            env = os.environ.copy()
+            if sys.platform.startswith("linux") and not env.get("DISPLAY"):
                 cmd.extend(["-platform", "offscreen"])
+                env.setdefault("QT_QPA_PLATFORM", "offscreen")
             cmd.extend(["-r", os.path.abspath(__file__), "--no-reexec"] + sys.argv[1:])
-            res = subprocess.run(cmd)
+            res = subprocess.run(cmd, env=env)
             return res.returncode
         print("[ERROR] Agisoft Metashape Pro executable not found. Cannot submit cluster batch.", file=sys.stderr)
         return 1
@@ -601,8 +612,7 @@ def main() -> int:
                 **disc_kwargs,
             )
             excl_pats = [
-                unicodedata.normalize("NFC", p).lower()
-                for p in parse_exclude_folder_patterns(args.exclude_folders)
+                unicodedata.normalize("NFC", p).lower() for p in parse_exclude_folder_patterns(args.exclude_folders)
             ]
             if excl_pats and projects:
                 filtered_projects = []

@@ -13,10 +13,12 @@ import os
 import re
 import shutil
 import socket
+import stat
 import string
 import struct
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -211,9 +213,7 @@ def _is_linux_tmpfs_path(path: str) -> bool:
                     continue
                 mnt_point = parts[1].replace("\\040", " ")
                 fs_type = parts[2].lower()
-                if target == mnt_point or (
-                    mnt_point == "/" or target.startswith(mnt_point.rstrip("/") + "/")
-                ):
+                if target == mnt_point or (mnt_point == "/" or target.startswith(mnt_point.rstrip("/") + "/")):
                     if len(mnt_point) > len(best_mount):
                         best_mount = mnt_point
                         best_fstype = fs_type
@@ -447,6 +447,15 @@ def reconcile_staged_psx_chunk_id(
     if old_id == target_id and old_dir == target_id:
         return False, old_id, target_id
 
+    for other_node in chunk_nodes:
+        if other_node is target_node:
+            continue
+        other_id = str(other_node.attrib.get("id", ""))
+        other_path = str(other_node.attrib.get("path", "")).replace("\\", "/")
+        other_dir = other_path.split("/")[0] if "/" in other_path else ""
+        if other_id == target_id or other_dir == target_id:
+            return False, old_id, target_id
+
     src_dir = os.path.join(local_files_dir, old_dir)
     dst_dir = os.path.join(local_files_dir, target_id)
     if not os.path.isdir(src_dir):
@@ -470,16 +479,16 @@ def reconcile_staged_psx_chunk_id(
             if os.path.isdir(dst_bak):
                 shutil.rmtree(dst_bak, ignore_errors=True)
             if os.path.isdir(dst_dir):
-                os.rename(dst_dir, dst_bak)
+                _rename_with_retry(dst_dir, dst_bak)
                 backed_up_dst = True
-            os.rename(src_dir, dst_dir)
+            _rename_with_retry(src_dir, dst_dir)
             renamed = True
 
         with zipfile.ZipFile(tmp_pz, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("doc.xml", new_xml.encode("utf-8"))
             for name, payload in other_entries:
                 zf.writestr(name, payload)
-        os.replace(tmp_pz, local_pz)
+        _replace_with_retry(tmp_pz, local_pz)
         if backed_up_dst and os.path.isdir(dst_bak):
             shutil.rmtree(dst_bak, ignore_errors=True)
         return True, old_id, target_id
@@ -548,8 +557,140 @@ def _is_same_physical_dir(dir_a: str, dir_b: str) -> bool:
     return os.path.normcase(os.path.realpath(dir_a)) == os.path.normcase(os.path.realpath(dir_b))
 
 
+def _is_transient_win_lock_error(exc: OSError) -> bool:
+    """Return True if ``exc`` is a transient Windows AV/handle sharing error (WinError 5/32)."""
+    if _is_disk_full_error(exc):
+        return False
+    if getattr(exc, "winerror", None) in (5, 32):
+        return True
+    if isinstance(exc, PermissionError):
+        return True
+    return getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM, errno.EBUSY)
+
+
+def _retry_fs_op(fn, src: str, dst: str, delays: tuple[float, ...] = (0.2, 0.5, 1.0, 2.0)) -> None:
+    """Execute ``fn(src, dst)`` retrying transient WinError 5/32 sharing locks (never swallowing ENOSPC)."""
+    last_err: OSError | None = None
+    for delay_s in (*delays, 0.0):
+        try:
+            fn(src, dst)
+            return
+        except OSError as exc:
+            last_err = exc
+            if _is_disk_full_error(exc) or not _is_transient_win_lock_error(exc) or delay_s <= 0.0:
+                raise
+            time.sleep(delay_s)
+    if last_err is not None:
+        raise last_err
+
+
+def _rename_with_retry(src: str, dst: str, delays: tuple[float, ...] = (0.2, 0.5, 1.0, 2.0)) -> None:
+    """Rename path with transient WinError 5/32 retries."""
+    _retry_fs_op(os.rename, src, dst, delays=delays)
+
+
+def _replace_with_retry(src: str, dst: str, delays: tuple[float, ...] = (0.2, 0.5, 1.0, 2.0)) -> None:
+    """Atomically replace destination file with transient WinError 5/32 retries."""
+    _retry_fs_op(os.replace, src, dst, delays=delays)
+
+
+def _replace_file_cross_volume_safe(s_file: str, d_file: str, target_root: str) -> None:
+    """Atomically move ``s_file`` over ``d_file``, clearing read-only flags and handling EXDEV."""
+    try:
+        _replace_with_retry(s_file, d_file)
+        return
+    except OSError as exc:
+        if os.path.isfile(d_file) and (getattr(exc, "winerror", None) == 5 or isinstance(exc, PermissionError)):
+            try:
+                os.chmod(d_file, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            _replace_with_retry(s_file, d_file)
+            return
+        if getattr(exc, "errno", None) == errno.EXDEV or getattr(exc, "winerror", None) == 17:
+            os.makedirs(target_root, exist_ok=True)
+            tmp_dst = f"{d_file}.xvol_{os.getpid()}.tmp"
+            try:
+                shutil.copy2(s_file, tmp_dst)
+                if os.path.isfile(d_file):
+                    try:
+                        os.chmod(d_file, stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
+                _replace_with_retry(tmp_dst, d_file)
+                try:
+                    os.remove(s_file)
+                except OSError:
+                    pass
+                return
+            except Exception:
+                if os.path.isfile(tmp_dst):
+                    try:
+                        os.remove(tmp_dst)
+                    except OSError:
+                        pass
+                raise
+        raise
+
+
+def _merge_tree_atomic(src_tree: str, dst_dir: str) -> None:
+    """Atomically move/replace files bottom-up from ``src_tree`` into locked ``dst_dir`` and prune stale entries."""
+    os.makedirs(dst_dir, exist_ok=True)
+    expected_rel_files: set[str] = set()
+    expected_rel_dirs: set[str] = set()
+    for root, dirs, files in os.walk(src_tree, topdown=False):
+        rel_root = os.path.relpath(root, src_tree)
+        rel_norm = "" if rel_root in (".", "") else rel_root
+        if rel_norm:
+            expected_rel_dirs.add(os.path.normcase(rel_norm))
+        for dname in dirs:
+            d_rel = os.path.join(rel_norm, dname) if rel_norm else dname
+            expected_rel_dirs.add(os.path.normcase(d_rel))
+        target_root = dst_dir if not rel_norm else os.path.join(dst_dir, rel_norm)
+        if os.path.isfile(target_root):
+            try:
+                os.chmod(target_root, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            os.remove(target_root)
+        os.makedirs(target_root, exist_ok=True)
+        for fname in sorted(files):
+            s_file = os.path.join(root, fname)
+            d_file = os.path.join(target_root, fname)
+            if os.path.isdir(d_file):
+                shutil.rmtree(d_file, ignore_errors=True)
+            _replace_file_cross_volume_safe(s_file, d_file, target_root)
+            f_rel = os.path.join(rel_norm, fname) if rel_norm else fname
+            expected_rel_files.add(os.path.normcase(f_rel))
+
+    for root, dirs, files in os.walk(dst_dir, topdown=False):
+        rel_root = os.path.relpath(root, dst_dir)
+        rel_norm = "" if rel_root in (".", "") else rel_root
+        for fname in files:
+            if fname.lower() == "lock":
+                continue
+            f_rel = os.path.normcase(os.path.join(rel_norm, fname) if rel_norm else fname)
+            if f_rel not in expected_rel_files:
+                stale_fp = os.path.join(root, fname)
+                try:
+                    os.chmod(stale_fp, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+                try:
+                    os.remove(stale_fp)
+                except OSError:
+                    pass
+        for dname in dirs:
+            d_rel = os.path.normcase(os.path.join(rel_norm, dname) if rel_norm else dname)
+            if d_rel not in expected_rel_dirs:
+                try:
+                    os.rmdir(os.path.join(root, dname))
+                except OSError:
+                    pass
+
+
 def _sync_directory_atomic(s_path: str, d_path: str, uniq_tag: str, ignore_fn) -> None:
-    """Copy a staging directory to ``d_path`` via sibling temp-dir swap with safe rollback."""
+    """Copy a staging directory to ``d_path`` via sibling temp-dir swap with per-file atomic fallback."""
     tmp_d = f"{d_path}.sync_new_{uniq_tag}"
     old_d = f"{d_path}.sync_old_{uniq_tag}"
     if os.path.exists(tmp_d):
@@ -559,52 +700,48 @@ def _sync_directory_atomic(s_path: str, d_path: str, uniq_tag: str, ignore_fn) -
     except Exception:
         shutil.rmtree(tmp_d, ignore_errors=True)
         raise
+
     moved_old = False
     try:
         if os.path.isdir(d_path):
             if os.path.exists(old_d):
                 shutil.rmtree(old_d, ignore_errors=True)
-            os.rename(d_path, old_d)
+            _rename_with_retry(d_path, old_d)
             moved_old = True
-        last_rename_err: OSError | None = None
-        for delay_s in (0.2, 0.5, 0.0):
-            try:
-                os.rename(tmp_d, d_path)
-                last_rename_err = None
-                break
-            except OSError as exc_rn:
-                last_rename_err = exc_rn
-                if _is_disk_full_error(exc_rn) or delay_s <= 0.0:
-                    break
-                import time
-
-                time.sleep(delay_s)
-        if last_rename_err is not None:
-            raise last_rename_err
+        _rename_with_retry(tmp_d, d_path)
         if os.path.isdir(old_d):
             shutil.rmtree(old_d, ignore_errors=True)
     except OSError as e_swap:
-        shutil.rmtree(tmp_d, ignore_errors=True)
-        if _is_disk_full_error(e_swap) or not moved_old:
+        if _is_disk_full_error(e_swap) or not os.path.isdir(tmp_d):
+            shutil.rmtree(tmp_d, ignore_errors=True)
             if moved_old and os.path.isdir(old_d) and not os.path.exists(d_path):
                 try:
-                    os.rename(old_d, d_path)
+                    _rename_with_retry(old_d, d_path)
                 except OSError:
                     pass
             raise
-        try:
-            shutil.copytree(s_path, d_path, dirs_exist_ok=True, ignore=ignore_fn)
-        except Exception:
-            if moved_old and os.path.isdir(old_d):
-                if os.path.exists(d_path):
+
+        if not moved_old:
+            # Directory handle locked on target prevented d_path -> old_d; merge per-file atomically
+            try:
+                _merge_tree_atomic(tmp_d, d_path)
+            finally:
+                shutil.rmtree(tmp_d, ignore_errors=True)
+        else:
+            shutil.rmtree(tmp_d, ignore_errors=True)
+            try:
+                shutil.copytree(s_path, d_path, dirs_exist_ok=True, ignore=ignore_fn)
+                if os.path.isdir(old_d):
+                    shutil.rmtree(old_d, ignore_errors=True)
+            except Exception:
+                if os.path.isdir(d_path):
                     shutil.rmtree(d_path, ignore_errors=True)
-                try:
-                    os.rename(old_d, d_path)
-                except OSError:
-                    pass
-            raise
-        if os.path.isdir(old_d):
-            shutil.rmtree(old_d, ignore_errors=True)
+                if os.path.isdir(old_d) and not os.path.exists(d_path):
+                    try:
+                        _rename_with_retry(old_d, d_path)
+                    except OSError:
+                        pass
+                raise
 
 
 def sync_staged_project_to_network(local_stage_dir: str, target_network_dir: str) -> bool:
@@ -677,7 +814,7 @@ def sync_staged_project_to_network(local_stage_dir: str, target_network_dir: str
                                 pass
                         raise
                     try:
-                        os.replace(tmp_file, d_path)
+                        _replace_with_retry(tmp_file, d_path)
                     except OSError as e_rep:
                         if os.path.isfile(tmp_file):
                             try:
@@ -696,7 +833,7 @@ def sync_staged_project_to_network(local_stage_dir: str, target_network_dir: str
                 tmp_psx = f"{d_path}.sync_tmp_{uniq_tag}"
                 try:
                     shutil.copy2(s_path, tmp_psx)
-                    os.replace(tmp_psx, d_path)
+                    _replace_with_retry(tmp_psx, d_path)
                 except Exception:
                     if os.path.isfile(tmp_psx):
                         try:

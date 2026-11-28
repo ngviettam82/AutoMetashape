@@ -576,9 +576,7 @@ def discover_dual_share_projects(
                 continue
             if excl_patterns and any(pat in entry_l for pat in excl_patterns):
                 continue
-            if not include_all_folders and (
-                entry_l in excluded_names or entry_l.startswith(excluded_prefixes)
-            ):
+            if not include_all_folders and (entry_l in excluded_names or entry_l.startswith(excluded_prefixes)):
                 if _dir_contains_images(full_p, excl_patterns):
                     print(
                         f"  [Dual-Share Notice] Skipped folder '{entry}' matching default exclusion pattern "
