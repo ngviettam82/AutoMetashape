@@ -35,6 +35,7 @@ from autometashape.cluster.hardware import (
     get_local_hostname,
     is_healthy_online_worker,
     normalize_rpc_list_response,
+    resolve_cluster_server_address,
     split_host_port,
 )
 
@@ -274,19 +275,7 @@ class _PROCESSENTRY32W(ctypes.Structure):
 
 def _split_host_port(server_host: str, default_port: int = 5840) -> tuple[str, int]:
     """Parse ``host[:port]`` or ``[ipv6]:port`` cleanly without splitting IPv6 colons."""
-    raw = str(server_host or "127.0.0.1").strip()
-    if raw.startswith("[") and "]" in raw:
-        end = raw.index("]")
-        host = raw[1:end]
-        rest = raw[end + 1 :]
-        if rest.startswith(":") and rest[1:].isdigit():
-            return host, int(rest[1:])
-        return host, default_port
-    if raw.count(":") == 1:
-        h, p = raw.rsplit(":", 1)
-        if p.isdigit():
-            return h, int(p)
-    return raw, default_port
+    return split_host_port(server_host, default_port=default_port)
 
 
 def _atomic_write_json(target_path: str, payload: Any, retries: int = 3) -> None:
@@ -565,19 +554,27 @@ def cleanup_scratch_locks(
             and os.path.normcase(os.path.abspath(d)) == os.path.normcase(os.path.abspath(target_dir))
             and (os.path.isdir(os.path.join(d, ".git")) or os.path.isfile(os.path.join(d, "pyproject.toml")))
         )
+        from autometashape.cluster.staging import _is_safe_real_subdir, _safe_norm_realpath
+
         try:
             norm_base = os.path.normpath(d)
+            base_real = _safe_norm_realpath(norm_base)
+            seen_real: set[str] = {base_real}
             base_depth = norm_base.rstrip(r"\/").count(os.sep)
             for root, dirs, files in os.walk(norm_base):
+                cur_root_real = _safe_norm_realpath(root)
                 kept_dirs: List[str] = []
-                for sub in dirs:
+                for sub in sorted(dirs):
                     if sub.lower() in _IGNORED_LOCK_SCAN_DIRS:
                         continue
+                    sub_path = os.path.join(root, sub)
                     m_stage = _STAGE_DIR_PID_RE.search(sub)
                     if m_stage:
                         stage_pid = int(m_stage.group(1))
                         if (target_pids and stage_pid not in target_pids) or _is_pid_alive(stage_pid):
                             continue
+                    if not _is_safe_real_subdir(cur_root_real, base_real, sub, sub_path, seen_real):
+                        continue
                     kept_dirs.append(sub)
                 dirs[:] = kept_dirs
 
@@ -614,25 +611,41 @@ def cleanup_scratch_locks(
                                     else:
                                         raise
                                 try:
-                                    _fcntl.flock(_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                                    if _opened_rw and hasattr(_fcntl, "lockf"):
-                                        _fcntl.lockf(_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                                except (BlockingIOError, OSError):
-                                    continue
+                                    try:
+                                        _fcntl.flock(_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                                        if hasattr(_fcntl, "lockf"):
+                                            _lockf_mode = (
+                                                _fcntl.LOCK_EX
+                                                if _opened_rw
+                                                else getattr(_fcntl, "LOCK_SH", _fcntl.LOCK_EX)
+                                            )
+                                            _fcntl.lockf(_fd, _lockf_mode | _fcntl.LOCK_NB)
+                                    except (BlockingIOError, OSError):
+                                        continue
+                                    try:
+                                        os.remove(lock_path)
+                                        removed_locks.append(lock_path)
+                                    except Exception:
+                                        pass
                                 finally:
                                     try:
                                         os.close(_fd)
                                     except OSError:
                                         pass
                             except ImportError:
-                                pass
+                                try:
+                                    os.remove(lock_path)
+                                    removed_locks.append(lock_path)
+                                except Exception:
+                                    pass
                             except OSError:
                                 continue
-                        try:
-                            os.remove(lock_path)
-                            removed_locks.append(lock_path)
-                        except Exception:
-                            pass
+                        else:
+                            try:
+                                os.remove(lock_path)
+                                removed_locks.append(lock_path)
+                            except Exception:
+                                pass
         except Exception:
             pass
 
@@ -1099,7 +1112,7 @@ def abort_remote_worker(
         if client is None and Metashape is not None:
             try:
                 net_client = Metashape.NetworkClient()
-                host, port = split_host_port(server_host)
+                host, port = split_host_port(resolve_cluster_server_address(cli_server=server_host))
                 connect_network_client(net_client, host, port)
                 client = net_client
                 owned_client = True
@@ -1114,7 +1127,7 @@ def abort_remote_worker(
 
                 ms_exe = find_metashape_path()
                 if ms_exe and os.path.isfile(ms_exe):
-                    host_str, port_num = split_host_port(server_host)
+                    host_str, port_num = split_host_port(resolve_cluster_server_address(cli_server=server_host))
                     helper_code = (
                         "import Metashape, sys\n"
                         "host = sys.argv[1]\n"
@@ -1259,20 +1272,32 @@ def abort_remote_worker(
                             ack_seen = True
                     else:
                         try:
-                            for fname in os.listdir(aborts_dir):
-                                if not fname.lower().endswith((".broadcast_ack", ".abort_ack")):
-                                    continue
-                                fpath = os.path.join(aborts_dir, fname)
+                            ack_files = os.listdir(aborts_dir)
+                        except OSError:
+                            ack_files = []
+                        for fname in ack_files:
+                            if not fname.lower().endswith((".broadcast_ack", ".abort_ack")):
+                                continue
+                            fpath = os.path.join(aborts_dir, fname)
+                            try:
                                 with open(fpath, "r", encoding="utf-8") as af:
                                     adata = json.load(af)
-                                if isinstance(adata, dict) and (
-                                    (dispatched_signal_id and str(adata.get("signal_id") or "") == dispatched_signal_id)
-                                    or dispatched_signal_id in (adata.get("acked_signal_ids") or [])
-                                ):
-                                    ack_seen = True
-                                    break
-                        except Exception:
-                            pass
+                            except Exception:
+                                continue
+                            acked_ids = adata.get("acked_signal_ids") if isinstance(adata, dict) else None
+                            if (
+                                isinstance(adata, dict)
+                                and dispatched_signal_id
+                                and (
+                                    str(adata.get("signal_id") or "") == dispatched_signal_id
+                                    or (
+                                        isinstance(acked_ids, (list, tuple, set))
+                                        and any(str(sid) == dispatched_signal_id for sid in acked_ids)
+                                    )
+                                )
+                            ):
+                                ack_seen = True
+                                break
             else:
                 if ack_path and os.path.isfile(ack_path):
                     ack_seen = True
@@ -1296,7 +1321,9 @@ def abort_remote_worker(
                                     ready_hosts.add(w_hname)
                                 elif not pre_abort_hosts:
                                     reconnected = True
-                        if pre_abort_hosts and pre_abort_hosts.issubset(ready_hosts):
+                        if (pre_abort_hosts and pre_abort_hosts.issubset(ready_hosts)) or (
+                            not pre_abort_hosts and ready_hosts
+                        ):
                             reconnected = True
                     else:
                         for w in workers_now:

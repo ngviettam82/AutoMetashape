@@ -462,7 +462,8 @@ class SkillValidator:
                     # Attempt true relative symlink first
                     if link_path.is_symlink() or link_path.is_file():
                         link_path.unlink()
-                    os.symlink(expected_rel, str(link_path))
+                    link_target = expected_rel.replace("/", "\\") if os.name == "nt" else expected_rel
+                    os.symlink(link_target, str(link_path), target_is_directory=True)
                     created += 1
                     logs.append(f"Created symlink: .agents/skills/{slug} -> {expected_rel}")
                 except (OSError, NotImplementedError):

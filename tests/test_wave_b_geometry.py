@@ -868,7 +868,7 @@ class TestWaveBGeometry(unittest.TestCase):
         def _fake_isolate(ch_arg: Any, label_prefix: str = "", **_kw: Any) -> list[tuple[str, Any]]:
             return [(label_prefix, ch_arg)]
 
-        def _record_gradual(ch_arg: Any) -> dict[str, Any]:
+        def _record_gradual(ch_arg: Any, *_a: Any, **_kw: Any) -> dict[str, Any]:
             gradual_calls.append(ch_arg.label)
             return {}
 
@@ -897,6 +897,7 @@ class TestWaveBGeometry(unittest.TestCase):
                     "kept_distant": [[c.key for c in dist_cams]],
                 },
                 unaligned_groups=[[c.key for c in res_cams]],
+                run_gradual_selection=True,
             )
 
         self.assertTrue(recorded_res_xs and all(x > 685000.0 for x in recorded_res_xs))

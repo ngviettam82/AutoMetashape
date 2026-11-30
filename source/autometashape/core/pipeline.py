@@ -15,10 +15,13 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
+import socket
 import sys
 import threading
 import time
+import uuid
 from typing import Any
 
 try:
@@ -27,7 +30,14 @@ except ImportError:
     Metashape = None
 
 from autometashape.cluster.dual_share import is_subpath, resolve_result_network_root
-from autometashape.cluster.hardware import extract_unc_root, is_healthy_online_worker
+from autometashape.cluster.hardware import (
+    connect_network_client,
+    extract_unc_root,
+    format_host_port,
+    is_healthy_online_worker,
+    resolve_cluster_server_address,
+    split_host_port,
+)
 from autometashape.cluster.orchestrator import (
     ALIGN_DOWNSCALE_MAP,
     DEPTH_DOWNSCALE_MAP,
@@ -46,11 +56,14 @@ from autometashape.cluster.orchestrator import (
     safe_create_cluster_batch,
 )
 from autometashape.cluster.staging import (
+    _make_safe_copytree_ignore,
     _read_primary_chunk_id,
+    _safe_norm_realpath,
     check_scratch_disk_headroom,
     get_optimal_local_scratch_dir,
     get_psx_files_dir,
     reconcile_staged_psx_chunk_id,
+    snapshot_completed_status,
     sync_staged_project_to_network,
 )
 from autometashape.core.alignment_hygiene import (
@@ -64,8 +77,11 @@ from autometashape.core.alignment_hygiene import (
     zero_unstable_lens_params,
 )
 from autometashape.core.crs_utils import (
+    classify_crs,
     crs_linear_unit_to_meters,
     crs_vertical_unit_to_meters,
+    get_camera_crs,
+    get_marker_crs,
     is_compound_or_geoid_crs,
     is_georeferenced_crs,
     is_linear_crs,
@@ -232,59 +248,103 @@ def _select_metric_projection(chunk: Any, asset_label: str, preserve_vertical: b
         and not _is_local_or_unreferenced_crs(target_crs)
         and not (preserve_vertical and is_compound_or_geoid_crs(target_crs))
     ):
+        cam_crs = get_camera_crs(chunk)
+        marker_crs = get_marker_crs(chunk)
+        try:
+            wgs84 = Metashape.CoordinateSystem("EPSG::4326")
+        except Exception:
+            wgs84 = None
+        cam_kind = classify_crs(cam_crs) if cam_crs is not None else "geographic"
         lons: list[float] = []
         lats: list[float] = []
-        for cam in getattr(chunk, "cameras", None) or []:
-            ref = getattr(cam, "reference", None)
-            loc = getattr(ref, "location", None) if ref is not None else None
-            if (
-                loc is not None
-                and getattr(ref, "enabled", True)
-                and getattr(cam, "transform", None)
-                and getattr(cam, "enabled", True)
-            ):
-                lon = float(loc.x)
-                lat = float(loc.y)
+        if cam_kind != "local":
+            for cam in getattr(chunk, "cameras", None) or []:
+                ref = getattr(cam, "reference", None)
+                loc = getattr(ref, "location", None) if ref is not None else None
                 if (
-                    math.isfinite(lon)
-                    and math.isfinite(lat)
-                    and -180.0 <= lon <= 180.0
-                    and -90.0 <= lat <= 90.0
-                    and (abs(lat) > 0.001 or abs(lon) > 0.001)
+                    loc is not None
+                    and getattr(ref, "enabled", True)
+                    and getattr(cam, "transform", None)
+                    and getattr(cam, "enabled", True)
                 ):
-                    lons.append(lon)
-                    lats.append(lat)
-        if not lons:
-            wgs84 = None
-            try:
-                wgs84 = Metashape.CoordinateSystem("EPSG::4326")
-            except Exception:
-                wgs84 = None
-            for marker in getattr(chunk, "markers", None) or []:
-                mref = getattr(marker, "reference", None)
-                mloc = getattr(mref, "location", None) if mref is not None else None
-                if mloc is None or not getattr(mref, "enabled", True):
-                    continue
-                pt = mloc
-                if wgs84 is not None and target_crs is not None:
+                    pt = loc
+                    if cam_kind in ("projected", "geocentric"):
+                        if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
+                            continue
+                        try:
+                            pt = Metashape.CoordinateSystem.transform(loc, cam_crs, wgs84)
+                        except Exception:
+                            continue
+                        if pt is None:
+                            continue
+                    elif wgs84 is not None and cam_crs is not None and hasattr(Metashape, "CoordinateSystem"):
+                        try:
+                            cand = Metashape.CoordinateSystem.transform(loc, cam_crs, wgs84)
+                            if (
+                                cand is not None
+                                and isinstance(getattr(cand, "x", None), (int, float))
+                                and isinstance(getattr(cand, "y", None), (int, float))
+                            ):
+                                pt = cand
+                        except Exception:
+                            pt = loc
                     try:
-                        pt = Metashape.CoordinateSystem.transform(mloc, target_crs, wgs84)
+                        lon = float(pt.x)
+                        lat = float(pt.y)
                     except Exception:
-                        pt = mloc
-                try:
-                    lon = float(pt.x)
-                    lat = float(pt.y)
-                except Exception:
-                    continue
-                if (
-                    math.isfinite(lon)
-                    and math.isfinite(lat)
-                    and -180.0 <= lon <= 180.0
-                    and -90.0 <= lat <= 90.0
-                    and (abs(lat) > 0.001 or abs(lon) > 0.001)
-                ):
-                    lons.append(lon)
-                    lats.append(lat)
+                        continue
+                    if (
+                        math.isfinite(lon)
+                        and math.isfinite(lat)
+                        and -180.0 <= lon <= 180.0
+                        and -90.0 <= lat <= 90.0
+                        and (abs(lat) > 0.001 or abs(lon) > 0.001)
+                    ):
+                        lons.append(lon)
+                        lats.append(lat)
+        if not lons:
+            marker_kind = classify_crs(marker_crs) if marker_crs is not None else "geographic"
+            if marker_kind != "local":
+                for marker in getattr(chunk, "markers", None) or []:
+                    mref = getattr(marker, "reference", None)
+                    mloc = getattr(mref, "location", None) if mref is not None else None
+                    if mloc is None or not getattr(mref, "enabled", True):
+                        continue
+                    pt = mloc
+                    if marker_kind in ("projected", "geocentric"):
+                        if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
+                            continue
+                        try:
+                            pt = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
+                        except Exception:
+                            continue
+                        if pt is None:
+                            continue
+                    elif wgs84 is not None and marker_crs is not None and hasattr(Metashape, "CoordinateSystem"):
+                        try:
+                            cand = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
+                            if (
+                                cand is not None
+                                and isinstance(getattr(cand, "x", None), (int, float))
+                                and isinstance(getattr(cand, "y", None), (int, float))
+                            ):
+                                pt = cand
+                        except Exception:
+                            pt = mloc
+                    try:
+                        lon = float(pt.x)
+                        lat = float(pt.y)
+                    except Exception:
+                        continue
+                    if (
+                        math.isfinite(lon)
+                        and math.isfinite(lat)
+                        and -180.0 <= lon <= 180.0
+                        and -90.0 <= lat <= 90.0
+                        and (abs(lat) > 0.001 or abs(lon) > 0.001)
+                    ):
+                        lons.append(lon)
+                        lats.append(lat)
         if not lons:
             mat = getattr(getattr(chunk, "transform", None), "matrix", None)
             if mat is not None and wgs84 is not None:
@@ -336,7 +396,12 @@ def _select_metric_projection(chunk: Any, asset_label: str, preserve_vertical: b
 def _select_point_cloud_export_crs(chunk: Any, asset_label: str) -> Any:
     """Select a projected metric CRS when exporting point clouds from a geographic chunk CRS."""
     cur_crs = getattr(chunk, "crs", None)
-    if cur_crs is None or is_projected_crs(cur_crs) or _is_local_or_unreferenced_crs(cur_crs):
+    if (
+        cur_crs is None
+        or is_projected_crs(cur_crs)
+        or _is_local_or_unreferenced_crs(cur_crs)
+        or is_compound_or_geoid_crs(cur_crs)
+    ):
         return None
     _, target_crs, is_metric = _select_metric_projection(chunk, asset_label)
     if is_metric and target_crs is not None and target_crs is not cur_crs and is_projected_crs(target_crs):
@@ -445,16 +510,29 @@ def _safe_remove_stale_psx_lock(psx_path: str) -> bool:
         return False
     if sys.platform != "win32":
         try:
+            import errno
             import fcntl
 
-            flags = getattr(os, "O_RDWR", 0)
+            opened_rw = True
             try:
-                fd = os.open(lock_file, flags)
-            except OSError:
-                fd = os.open(lock_file, os.O_RDONLY)
+                fd = os.open(lock_file, getattr(os, "O_RDWR", 0))
+            except FileNotFoundError:
+                return False
+            except OSError as open_err:
+                if getattr(open_err, "errno", None) in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    try:
+                        fd = os.open(lock_file, os.O_RDONLY)
+                    except FileNotFoundError:
+                        return False
+                    opened_rw = False
+                else:
+                    return False
             try:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if hasattr(fcntl, "lockf"):
+                        lockf_mode = fcntl.LOCK_EX if opened_rw else getattr(fcntl, "LOCK_SH", fcntl.LOCK_EX)
+                        fcntl.lockf(fd, lockf_mode | fcntl.LOCK_NB)
                 except (BlockingIOError, OSError):
                     print(
                         f"  [Warning] Lock file '{lock_file}' is held by an active process; skipping removal.",
@@ -462,11 +540,18 @@ def _safe_remove_stale_psx_lock(psx_path: str) -> bool:
                     )
                     return False
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.remove(lock_file)
+                    return True
+                except FileNotFoundError:
+                    return False
+                except OSError as e_lock:
+                    print(f"  [Warning] Could not remove lock file '{lock_file}': {e_lock}", flush=True)
+                    return False
+            finally:
+                try:
+                    os.close(fd)
                 except OSError:
                     pass
-            finally:
-                os.close(fd)
         except ImportError:
             pass
         except OSError:
@@ -582,10 +667,12 @@ def _infer_reference_csv_format(ref_path: str) -> tuple[str, str, int]:
     """Infer Metashape ``(columns, delimiter, skip_rows)`` from an unambiguous CSV/TXT header row."""
     with open(ref_path, "r", encoding="utf-8-sig", errors="replace") as f:
         header_line = ""
-        for raw_line in f:
+        header_line_num = 1
+        for line_num, raw_line in enumerate(f, 1):
             stripped = raw_line.strip()
             if stripped and not stripped.startswith(("#", "//")):
                 header_line = stripped
+                header_line_num = line_num
                 break
     if not header_line:
         raise ValueError(f"Reference file '{ref_path}' has no header row; pass --reference-columns explicitly.")
@@ -621,7 +708,7 @@ def _infer_reference_csv_format(ref_path: str) -> tuple[str, str, int]:
             f"Reference file '{ref_path}' must contain name/label, X/lon, and Y/lat columns; "
             "pass --reference-columns explicitly."
         )
-    return "".join(cols), delimiter, 1
+    return "".join(cols), delimiter, header_line_num
 
 
 def _import_reference_safely(
@@ -662,6 +749,11 @@ def _import_reference_safely(
         if isinstance(raw_k, (int, str)):
             return raw_k
         return ("idx", fallback_idx)
+
+    pre_cam_crs = get_camera_crs(chunk)
+    raw_pre_wkt = getattr(pre_cam_crs, "wkt", None)
+    pre_cam_crs_wkt = raw_pre_wkt.strip() if isinstance(raw_pre_wkt, str) and raw_pre_wkt.strip() else ""
+    pre_cam_crs_georef = pre_cam_crs is not None and not is_local_or_engineering_crs(pre_cam_crs)
 
     cams_before = list(getattr(chunk, "cameras", None) or [])
     pre_refs: dict[Any, tuple[tuple[float, float, float] | None, tuple[float, float, float] | None, bool]] = {}
@@ -705,6 +797,29 @@ def _import_reference_safely(
         except TypeError:
             chunk.importReference(path=ref_path, format=fmt_csv)
 
+    post_cam_crs = get_camera_crs(chunk)
+    raw_post_wkt = getattr(post_cam_crs, "wkt", None)
+    post_cam_crs_wkt = raw_post_wkt.strip() if isinstance(raw_post_wkt, str) and raw_post_wkt.strip() else ""
+    post_cam_crs_georef = post_cam_crs is not None and not is_local_or_engineering_crs(post_cam_crs)
+    need_reproject = bool(
+        pre_cam_crs_georef
+        and pre_cam_crs_wkt
+        and post_cam_crs_georef
+        and post_cam_crs_wkt
+        and pre_cam_crs_wkt != post_cam_crs_wkt
+        and hasattr(Metashape, "CoordinateSystem")
+        and hasattr(Metashape.CoordinateSystem, "transform")
+        and hasattr(Metashape, "Vector")
+    )
+    src_crs = None
+    src_is_geo = False
+    if need_reproject:
+        try:
+            src_crs = Metashape.CoordinateSystem(pre_cam_crs_wkt)
+            src_is_geo = classify_crs(src_crs) == "geographic"
+        except Exception:
+            src_crs = None
+
     cams_after = list(getattr(chunk, "cameras", None) or [])
     for idx, cam in enumerate(cams_after):
         new_loc, new_acc, new_enabled = _ref_snapshot(cam)
@@ -721,9 +836,25 @@ def _import_reference_safely(
                 or (new_acc is not None and new_acc != old_acc)
                 or (not old_enabled and new_enabled)
             )
-        if was_added_or_updated and hasattr(cam, "meta"):
+        if was_added_or_updated:
+            if hasattr(cam, "meta"):
+                try:
+                    cam.meta["_autometashape_external_ref"] = "1"
+                except Exception:
+                    pass
+        elif src_crs is not None and old_snap is not None and old_snap[0] is not None:
+            ox, oy, _oz = old_snap[0]
+            if src_is_geo and abs(ox) < 1e-4 and abs(oy) < 1e-4:
+                continue
+            ref = getattr(cam, "reference", None)
+            loc = getattr(ref, "location", None) if ref is not None else None
+            if loc is None:
+                continue
             try:
-                cam.meta["_autometashape_external_ref"] = "1"
+                transformed = Metashape.CoordinateSystem.transform(loc, src_crs, post_cam_crs)
+                tx, ty, tz = float(transformed.x), float(transformed.y), float(transformed.z)
+                if math.isfinite(tx) and math.isfinite(ty) and math.isfinite(tz):
+                    ref.location = Metashape.Vector([tx, ty, tz])
             except Exception:
                 pass
 
@@ -1130,6 +1261,7 @@ def run_reconstruction(
     reference_crs: str = "",
     create_markers: bool = False,
     source_rel: str = "",
+    source_share: str = "",
     **kwargs: Any,
 ):
     """Executes the complete AutoMetashape photogrammetry reconstruction pipeline.
@@ -1232,9 +1364,15 @@ def run_reconstruction(
         project_name: Custom base name for project files and deliverables.
     """
     t_start = time.time()
+    orig_explicit_network_path = (
+        os.path.normpath(network_path.strip()) if isinstance(network_path, str) and network_path.strip() else ""
+    )
+    explicit_network_path = bool(orig_explicit_network_path)
+    is_worker_cli = any("--worker" in str(arg).lower() for arg in sys.argv)
     # When running locally on a cluster worker (not coordinator), prefer the worker's own
     # configured local network_path root over any coordinator drive/UNC string passed on CLI.
-    if not network_enable and Metashape is not None:
+    # Never let an ambient HKCU Registry settings.network_path hijack standalone local runs.
+    if not network_enable and (explicit_network_path or is_worker_cli) and Metashape is not None:
         app_obj = getattr(Metashape, "app", None)
         settings_obj = getattr(app_obj, "settings", None) if app_obj is not None else None
         local_np = getattr(settings_obj, "network_path", None) if settings_obj is not None else None
@@ -1360,7 +1498,9 @@ def run_reconstruction(
                             net_files,
                             local_files,
                             dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns("lock", "model.tmp", "*.tmp"),
+                            ignore=_make_safe_copytree_ignore(
+                                net_files, shutil.ignore_patterns("lock", "model.tmp", "*.tmp")
+                            ),
                         )
             elif not resume and local_staging_dir:
                 # Fresh run (--no-resume): purge only stale local NVMe scratch files, NEVER delete the
@@ -1395,10 +1535,29 @@ def run_reconstruction(
     psx_out = os.path.join(output_dir, f"{project_name}.psx")
     legacy_psx = os.path.join(output_dir, "building_reconstruction.psx")
 
-    # Initialize active status sidecar immediately for real-time IPC tracking
+    # Initialize active status sidecar and capture initial completion snapshot for stale-run protection
     if not status_file:
         status_file = os.path.join(output_dir, "_autometashape_status.json")
-    set_active_status_file(status_file)
+    raw_host_id = (os.environ.get("COMPUTERNAME") or "").strip() or socket.gethostname() or "node"
+    safe_host_id = re.sub(r"[^0-9A-Za-z_-]", "_", raw_host_id)[:24] or "node"
+    run_id = f"{safe_host_id}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    if target_network_output:
+        if status_file and not (local_staging_dir and is_subpath(status_file, local_staging_dir)):
+            target_status_path = status_file
+        else:
+            target_status_path = os.path.join(target_network_output, "_autometashape_status.json")
+    else:
+        target_status_path = status_file
+    initial_completed_snapshot = snapshot_completed_status(
+        target_network_output or output_dir,
+        status_path=target_status_path,
+    )
+    set_active_status_file(
+        status_file,
+        run_id=run_id,
+        initial_completed_snapshot=initial_completed_snapshot,
+        target_status_path=target_status_path,
+    )
 
     # Pre-initialize doc/chunk before defining atexit sync handler so early exceptions never raise UnboundLocalError
     # Capture original stub chunk ID before direct-storage runs overwrite psx_out in place
@@ -1472,7 +1631,13 @@ def run_reconstruction(
             # sync_staged_project_to_network() performs atomic sibling staging for .files and writes
             # .psx last, so we NEVER pre-delete target_network_output/<project>.files before copying.
             had_local_files = os.path.isdir(os.path.join(local_staging_dir, f"{project_name}.files"))
-            sync_ok = sync_staged_project_to_network(local_staging_dir, target_network_output)
+            sync_ok = sync_staged_project_to_network(
+                local_staging_dir,
+                target_network_output,
+                run_id=run_id,
+                initial_completed_snapshot=initial_completed_snapshot,
+                status_path=target_status_path,
+            )
             if sync_ok:
                 if replace_fresh_project and not had_local_files:
                     net_stale_files = get_psx_files_dir(os.path.join(target_network_output, f"{project_name}.psx"))
@@ -1496,9 +1661,19 @@ def run_reconstruction(
                             pass
                 if status_file and is_subpath(status_file, local_staging_dir):
                     rel_status = os.path.relpath(status_file, local_staging_dir)
-                    set_active_status_file(os.path.join(target_network_output, rel_status))
+                    set_active_status_file(
+                        os.path.join(target_network_output, rel_status),
+                        run_id=run_id,
+                        initial_completed_snapshot=initial_completed_snapshot,
+                        target_status_path=target_status_path,
+                    )
                 elif status_file:
-                    set_active_status_file(status_file)
+                    set_active_status_file(
+                        status_file,
+                        run_id=run_id,
+                        initial_completed_snapshot=initial_completed_snapshot,
+                        target_status_path=target_status_path,
+                    )
                 else:
                     set_active_status_file(None)
                 print(
@@ -1526,12 +1701,11 @@ def run_reconstruction(
     pro_plan = None
     usgs_stats = None
     rolling_shutter_explicit = rolling_shutter is not None
+    build_pc_explicit = build_point_cloud is not None
+    build_ortho_explicit = build_orthomosaic is not None
     if preset == "building":
         preset = "pro"
-    if preset == "custom":
-        is_auto = False
-    else:
-        is_auto = True
+    is_auto = bool(auto_params) or (preset != "custom")
 
     if is_auto:
         try:
@@ -1621,6 +1795,15 @@ def run_reconstruction(
         classify_ground = False
     if close_holes is None:
         close_holes = False
+    if not build_pc_explicit and (
+        export_point_cloud
+        or classify_ground
+        or classify_points
+        or (filter_point_confidence is not None and filter_point_confidence > 0)
+    ):
+        build_point_cloud = True
+    if not build_ortho_explicit and export_ortho:
+        build_orthomosaic = True
     eff_points_spacing = float(points_spacing or 0.02)
     if is_auto and abs(eff_points_spacing - 0.02) < 1e-6 and isinstance(survey_physics, dict):
         try:
@@ -1697,9 +1880,7 @@ def run_reconstruction(
 
     # When running in network worker mode, respect explicit operator overrides (AUTOMETASHAPE_EXPLICIT_GPU_MASK)
     # while self-healing poisoned gpu_mask==0 (e.g. interrupted CPU fallback in HKCU Registry) or 0xFFFFFFFF (iGPU).
-    is_network_worker = any("--worker" in arg.lower() for arg in sys.argv) or (
-        bool(network_path) and not network_enable
-    )
+    is_network_worker = is_worker_cli or (explicit_network_path and not network_enable)
     explicit_worker_mask = os.environ.get("AUTOMETASHAPE_EXPLICIT_GPU_MASK", "").strip()
     if explicit_worker_mask:
         print(
@@ -1740,25 +1921,37 @@ def run_reconstruction(
     net_client = None
     cluster_enabled = False
     active_cluster_workers = []
+    try:
+        safe_net_port = int(network_port) if (network_port is not None and not isinstance(network_port, bool)) else 5840
+        if not (1 <= safe_net_port <= 65535):
+            safe_net_port = 5840
+    except (TypeError, ValueError):
+        safe_net_port = 5840
+    resolved_net_display = format_host_port(str(network_host or "127.0.0.1"), safe_net_port)
     if network_enable and Metashape is not None and hasattr(Metashape, "app") and hasattr(Metashape.app, "settings"):
         try:
+            resolved_net_display = resolve_cluster_server_address(
+                cli_server=str(network_host or ""),
+                default_port=safe_net_port,
+            )
+            eff_net_host, eff_net_port = split_host_port(resolved_net_display, default_port=safe_net_port)
             print("\n=========================================================================")
             print("  AUTOMETASHAPE: DISTRIBUTED NETWORK PROCESSING CLUSTER")
-            print(f"  Server Host: {network_host}:{network_port}")
+            print(f"  Server Host: {resolved_net_display}")
             if network_path:
                 print(f"  Storage Root (UNC): {network_path}")
             print("=========================================================================", flush=True)
 
             Metashape.app.settings.network_enable = True
-            Metashape.app.settings.network_host = str(network_host).strip()
-            Metashape.app.settings.network_port = int(network_port)
+            Metashape.app.settings.network_host = eff_net_host
+            Metashape.app.settings.network_port = int(eff_net_port)
             if network_path:
                 Metashape.app.settings.network_path = str(network_path).strip()
 
             if hasattr(Metashape, "NetworkClient"):
                 client = Metashape.NetworkClient()
                 try:
-                    client.connect(f"{network_host}:{network_port}")
+                    connect_network_client(client, eff_net_host, int(eff_net_port))
                     raw_workers = client.workerList()
                     if isinstance(raw_workers, dict):
                         workers = raw_workers.get("workers", [])
@@ -1813,7 +2006,7 @@ def run_reconstruction(
                     except Exception:
                         pass
                     print(
-                        f"  [Network Cluster] [NOTICE] Server connection failed at {network_host}:{network_port} ({e_net_conn}). Processing locally.",
+                        f"  [Network Cluster] [NOTICE] Server connection failed at {resolved_net_display} ({e_net_conn}). Processing locally.",
                         flush=True,
                     )
         except Exception as e_net_init:
@@ -1851,7 +2044,12 @@ def run_reconstruction(
         except Exception:
             pass
         if status_file:
-            set_active_status_file(status_file)
+            set_active_status_file(
+                status_file,
+                run_id=run_id,
+                initial_completed_snapshot=initial_completed_snapshot,
+                target_status_path=target_status_path,
+            )
         if doc.chunk is None and len(doc.chunks) > 0:
             doc.chunk = doc.chunks[0]
 
@@ -1924,7 +2122,7 @@ def run_reconstruction(
             if stage_key:
                 emit_ipc_stage(stage_key, task_desc)
             print(
-                f"\n[Network Cluster] Dispatching '{task_desc}' to cluster ({network_host}:{network_port})...",
+                f"\n[Network Cluster] Dispatching '{task_desc}' to cluster ({resolved_net_display})...",
                 flush=True,
             )
 
@@ -2260,7 +2458,38 @@ def run_reconstruction(
     else:
         files_dir = get_psx_files_dir(psx_out)
         if not resume:
-            if os.path.isdir(files_dir) or os.path.exists(psx_out) or (target_psx and os.path.exists(target_psx)):
+            active_doc_path = (
+                getattr(getattr(getattr(Metashape, "app", None), "document", None), "path", "")
+                if Metashape is not None
+                else ""
+            ) or ""
+            same_active_doc = False
+            if isinstance(active_doc_path, str) and active_doc_path.strip() and os.path.isfile(psx_out):
+                try:
+                    if os.path.isfile(active_doc_path) and os.path.samefile(active_doc_path, psx_out):
+                        same_active_doc = True
+                except OSError:
+                    pass
+                if not same_active_doc:
+                    same_active_doc = _safe_norm_realpath(active_doc_path) == _safe_norm_realpath(psx_out)
+            psx_under_explicit_net = False
+            if (explicit_network_path or is_worker_cli) and (network_path or orig_explicit_network_path):
+                try:
+                    psx_under_explicit_net = (bool(network_path) and is_subpath(psx_out, network_path)) or (
+                        bool(orig_explicit_network_path) and is_subpath(psx_out, orig_explicit_network_path)
+                    )
+                except Exception:
+                    psx_under_explicit_net = False
+            is_live_worker_psx = os.path.isfile(psx_out) and (
+                same_active_doc or (psx_under_explicit_net and not network_enable and local_staging_dir is None)
+            )
+            if is_live_worker_psx:
+                print(
+                    "\n[Run Mode] Fresh reconstruction on active cluster batch project (--no-resume); "
+                    "preserving live stub on disk until first checkpoint save.",
+                    flush=True,
+                )
+            elif os.path.isdir(files_dir) or os.path.exists(psx_out) or (target_psx and os.path.exists(target_psx)):
                 print(
                     f"\n[Run Mode] Starting fresh reconstruction from scratch (--no-resume specified). Overwriting previous run in: {output_dir}",
                     flush=True,
@@ -2440,8 +2669,8 @@ def run_reconstruction(
                         key=lambda c: (
                             compute_block_backbone_score(
                                 list(getattr(c, "cameras", None) or []),
-                                metric_crs=_is_metric_crs(getattr(c, "crs", None)),
-                                crs=getattr(c, "crs", None),
+                                metric_crs=_is_metric_crs(get_camera_crs(c)),
+                                crs=get_camera_crs(c),
                             )[0],
                             len(getattr(c, "cameras", None) or []),
                         ),
@@ -2454,167 +2683,107 @@ def run_reconstruction(
                         if sub_chunk is not z0_anchor_chunk:
                             normalize_flight_takeoff_z0(sub_chunk, anchor_z0_override=shared_anchor_z0)
 
-                # Step 2: Feature Detection & Matching per chunk
-                for idx, c in enumerate(created_chunks):
-                    _set_chunk_meta(c, "_autometashape_alignment_finalized", "0")
-                    emit_ipc_stage("match", f"GPU Feature Matching for Chunk {idx + 1}/{len(created_chunks)}")
-                    print(
-                        f"\n[2/7] GPU Feature Matching for Chunk {idx + 1}/{len(created_chunks)} "
-                        f"('{c.label}', {len(c.cameras):,} cameras)...",
-                        flush=True,
-                    )
-                    t_match = time.time()
-                    c.matchPhotos(
-                        downscale=align_downscale,
-                        generic_preselection=True,
-                        reference_preselection=True,
-                        reference_preselection_mode=presel_mode_enum,
-                        keypoint_limit=keypoint_limit,
-                        keypoint_limit_per_mpx=keypoint_limit_per_mpx,
-                        tiepoint_limit=tiepoint_limit,
-                        mask_tiepoints=False,
-                        filter_stationary_points=filter_stationary_points,
-                        guided_matching=guided_matching,
-                    )
-                    print(f"  Matching finished for '{c.label}' in {(time.time() - t_match) / 60:.2f} min.", flush=True)
-
-                # Step 3: Camera Alignment per chunk
-                for idx, c in enumerate(created_chunks):
-                    emit_ipc_stage("align", f"Aligning Cameras for Chunk {idx + 1}/{len(created_chunks)}")
-                    print(
-                        f"\n[3/7] Aligning Cameras for Chunk {idx + 1}/{len(created_chunks)} "
-                        f"('{c.label}', Adaptive Fitting: {adaptive_fitting})...",
-                        flush=True,
-                    )
-                    t_align = time.time()
-                    c.alignCameras(adaptive_fitting=adaptive_fitting)
-                    if not adaptive_fitting:
-                        zero_unstable_lens_params(c)
-                    aligned_count = sum(1 for cam in c.cameras if cam.transform and cam.enabled)
-                    enabled_count = sum(1 for cam in c.cameras if cam.enabled)
-                    print(
-                        f"  Chunk '{c.label}' alignment finished in {(time.time() - t_align) / 60:.2f} min. "
-                        f"Aligned: {aligned_count}/{enabled_count} active cameras.",
-                        flush=True,
-                    )
-
-                    if filter_tiepoints:
-                        usgs_stats = filter_tie_points(c, adaptive_fitting=adaptive_fitting)
-
-                    try:
-                        c.updateTransform()
-                    except Exception:
-                        pass
-
-                aligned_chunks = [
-                    c for c in created_chunks if sum(1 for cam in c.cameras if cam.transform and cam.enabled) >= 2
-                ]
-                if len(aligned_chunks) == 0:
-                    raise RuntimeError(
-                        "No cameras could be aligned across any flight subfolder! "
-                        "Please verify photo quality and overlap."
-                    )
-
-                anchor_chunk = max(
-                    aligned_chunks,
-                    key=lambda c: (
-                        compute_block_backbone_score(
-                            [cam for cam in c.cameras if cam.transform and cam.enabled],
-                            metric_crs=_is_metric_crs(getattr(c, "crs", None)),
-                            crs=getattr(c, "crs", None),
-                        )[0],
-                        sum(1 for cam in c.cameras if cam.transform and cam.enabled),
-                    ),
-                )
-                ref_key = anchor_chunk.key
-                merge_chunk_keys = [c.key for c in aligned_chunks]
-                align_chunk_keys = [c.key for c in aligned_chunks]
-                if len(aligned_chunks) < len(created_chunks):
-                    skipped_labels = [c.label for c in created_chunks if c not in aligned_chunks]
-                    print(
-                        f"  [Multi-Chunk] Skipping {len(skipped_labels)} unaligned chunk(s) "
-                        f"from merge: {skipped_labels}",
-                        flush=True,
-                    )
-
-                if len(aligned_chunks) >= 2:
-                    align_mode = chunk_align_method.lower() if chunk_align_method else "camera"
-                    has_shared_cams = _chunks_share_camera_labels(aligned_chunks)
-                    has_shared_markers = _chunks_share_marker_labels(aligned_chunks)
-                    chunks_georef = _chunks_are_georeferenced(aligned_chunks)
-                    if align_mode == "point":
+                if not align_photos:
+                    print("\n[INFO] Multi-chunk photo alignment skipped by workflow selection.", flush=True)
+                    if created_chunks:
+                        doc.chunk = created_chunks[0]
+                        chunk = doc.chunk
+                else:
+                    # Step 2: Feature Detection & Matching per chunk
+                    for idx, c in enumerate(created_chunks):
+                        _set_chunk_meta(c, "_autometashape_alignment_finalized", "0")
+                        emit_ipc_stage("match", f"GPU Feature Matching for Chunk {idx + 1}/{len(created_chunks)}")
                         print(
-                            f"\n[Chunk Alignment] Registering {len(align_chunk_keys)} aligned chunks onto anchor "
-                            f"'{anchor_chunk.label}' using Point-Based RANSAC ICP (method=0, fit_scale=True)...",
+                            f"\n[2/7] GPU Feature Matching for Chunk {idx + 1}/{len(created_chunks)} "
+                            f"('{c.label}', {len(c.cameras):,} cameras)...",
                             flush=True,
                         )
-                        try:
-                            doc.alignChunks(
-                                chunks=align_chunk_keys,
-                                reference=ref_key,
-                                method=0,
-                                fit_scale=True,
-                                downscale=align_downscale,
-                                keypoint_limit=keypoint_limit,
-                            )
-                            for sec_chunk in aligned_chunks:
-                                if sec_chunk is anchor_chunk:
-                                    continue
-                                for cam in getattr(sec_chunk, "cameras", None) or []:
-                                    if getattr(cam, "reference", None) is not None:
-                                        cam.reference.enabled = False
-                            print("  [Chunk Alignment] Point-Based RANSAC ICP chunk alignment succeeded!", flush=True)
-                        except Exception as e_align:
-                            fb_method = 1 if has_shared_markers else (2 if has_shared_cams else None)
-                            if fb_method is not None:
-                                print(
-                                    f"  [Chunk Alignment] Point-based ICP raised '{e_align}'; "
-                                    f"falling back to method={fb_method}...",
-                                    flush=True,
-                                )
-                                try:
-                                    doc.alignChunks(
-                                        chunks=align_chunk_keys,
-                                        reference=ref_key,
-                                        method=fb_method,
-                                        fit_scale=False,
-                                    )
-                                    print(
-                                        f"  [Chunk Alignment] Fallback chunk alignment (method={fb_method}) succeeded!",
-                                        flush=True,
-                                    )
-                                except Exception as e_cam:
-                                    print(
-                                        f"  [Chunk Alignment] Fallback alignment raised '{e_cam}'; "
-                                        "proceeding with native camera transforms.",
-                                        flush=True,
-                                    )
-                            else:
-                                print(
-                                    f"  [Chunk Alignment] Point-based ICP raised '{e_align}'; "
-                                    "proceeding with native camera transforms.",
-                                    flush=True,
-                                )
-                    elif has_shared_cams:
+                        t_match = time.time()
+                        c.matchPhotos(
+                            downscale=align_downscale,
+                            generic_preselection=True,
+                            reference_preselection=True,
+                            reference_preselection_mode=presel_mode_enum,
+                            keypoint_limit=keypoint_limit,
+                            keypoint_limit_per_mpx=keypoint_limit_per_mpx,
+                            tiepoint_limit=tiepoint_limit,
+                            mask_tiepoints=False,
+                            filter_stationary_points=filter_stationary_points,
+                            guided_matching=guided_matching,
+                        )
                         print(
-                            f"\n[Chunk Alignment] Registering {len(align_chunk_keys)} aligned chunks sharing camera "
-                            f"labels onto '{anchor_chunk.label}' (method=2)...",
+                            f"  Matching finished for '{c.label}' in {(time.time() - t_match) / 60:.2f} min.",
                             flush=True,
                         )
+
+                    # Step 3: Camera Alignment per chunk
+                    for idx, c in enumerate(created_chunks):
+                        emit_ipc_stage("align", f"Aligning Cameras for Chunk {idx + 1}/{len(created_chunks)}")
+                        print(
+                            f"\n[3/7] Aligning Cameras for Chunk {idx + 1}/{len(created_chunks)} "
+                            f"('{c.label}', Adaptive Fitting: {adaptive_fitting})...",
+                            flush=True,
+                        )
+                        t_align = time.time()
+                        c.alignCameras(adaptive_fitting=adaptive_fitting)
+                        if not adaptive_fitting:
+                            zero_unstable_lens_params(c)
+                        aligned_count = sum(1 for cam in c.cameras if cam.transform and cam.enabled)
+                        enabled_count = sum(1 for cam in c.cameras if cam.enabled)
+                        print(
+                            f"  Chunk '{c.label}' alignment finished in {(time.time() - t_align) / 60:.2f} min. "
+                            f"Aligned: {aligned_count}/{enabled_count} active cameras.",
+                            flush=True,
+                        )
+
+                        if filter_tiepoints:
+                            usgs_stats = filter_tie_points(c, adaptive_fitting=adaptive_fitting)
+
                         try:
-                            doc.alignChunks(
-                                chunks=align_chunk_keys,
-                                reference=ref_key,
-                                method=2,
-                                fit_scale=False,
-                            )
+                            c.updateTransform()
+                        except Exception:
+                            pass
+
+                    aligned_chunks = [
+                        c for c in created_chunks if sum(1 for cam in c.cameras if cam.transform and cam.enabled) >= 2
+                    ]
+                    if len(aligned_chunks) == 0:
+                        raise RuntimeError(
+                            "No cameras could be aligned across any flight subfolder! "
+                            "Please verify photo quality and overlap."
+                        )
+
+                    anchor_chunk = max(
+                        aligned_chunks,
+                        key=lambda c: (
+                            compute_block_backbone_score(
+                                [cam for cam in c.cameras if cam.transform and cam.enabled],
+                                metric_crs=_is_metric_crs(get_camera_crs(c)),
+                                crs=get_camera_crs(c),
+                            )[0],
+                            sum(1 for cam in c.cameras if cam.transform and cam.enabled),
+                        ),
+                    )
+                    ref_key = anchor_chunk.key
+                    merge_chunk_keys = [c.key for c in aligned_chunks]
+                    align_chunk_keys = [c.key for c in aligned_chunks]
+                    if len(aligned_chunks) < len(created_chunks):
+                        skipped_labels = [c.label for c in created_chunks if c not in aligned_chunks]
+                        print(
+                            f"  [Multi-Chunk] Skipping {len(skipped_labels)} unaligned chunk(s) "
+                            f"from merge: {skipped_labels}",
+                            flush=True,
+                        )
+
+                    if len(aligned_chunks) >= 2:
+                        align_mode = chunk_align_method.lower() if chunk_align_method else "camera"
+                        has_shared_cams = _chunks_share_camera_labels(aligned_chunks)
+                        has_shared_markers = _chunks_share_marker_labels(aligned_chunks)
+                        chunks_georef = _chunks_are_georeferenced(aligned_chunks)
+                        if align_mode == "point":
                             print(
-                                "  [Chunk Alignment] Camera/GPS-based chunk alignment (method=2) succeeded!", flush=True
-                            )
-                        except Exception as e_cam:
-                            print(
-                                f"  [Chunk Alignment] Camera-based registration raised '{e_cam}'; "
-                                "falling back to Point-Based RANSAC ICP (method=0)...",
+                                f"\n[Chunk Alignment] Registering {len(align_chunk_keys)} aligned chunks onto anchor "
+                                f"'{anchor_chunk.label}' using Point-Based RANSAC ICP (method=0, fit_scale=True)...",
                                 flush=True,
                             )
                             try:
@@ -2626,9 +2795,139 @@ def run_reconstruction(
                                     downscale=align_downscale,
                                     keypoint_limit=keypoint_limit,
                                 )
+                                for sec_chunk in aligned_chunks:
+                                    if sec_chunk is anchor_chunk:
+                                        continue
+                                    for cam in getattr(sec_chunk, "cameras", None) or []:
+                                        if getattr(cam, "reference", None) is not None:
+                                            cam.reference.enabled = False
                                 print(
-                                    "  [Chunk Alignment] Point-Based RANSAC ICP chunk alignment succeeded!",
+                                    "  [Chunk Alignment] Point-Based RANSAC ICP chunk alignment succeeded!", flush=True
+                                )
+                            except Exception as e_align:
+                                fb_method = 1 if has_shared_markers else (2 if has_shared_cams else None)
+                                if fb_method is not None:
+                                    print(
+                                        f"  [Chunk Alignment] Point-based ICP raised '{e_align}'; "
+                                        f"falling back to method={fb_method}...",
+                                        flush=True,
+                                    )
+                                    try:
+                                        doc.alignChunks(
+                                            chunks=align_chunk_keys,
+                                            reference=ref_key,
+                                            method=fb_method,
+                                            fit_scale=False,
+                                        )
+                                        print(
+                                            f"  [Chunk Alignment] Fallback chunk alignment (method={fb_method}) succeeded!",
+                                            flush=True,
+                                        )
+                                    except Exception as e_cam:
+                                        print(
+                                            f"  [Chunk Alignment] Fallback alignment raised '{e_cam}'; "
+                                            "proceeding with native camera transforms.",
+                                            flush=True,
+                                        )
+                                else:
+                                    print(
+                                        f"  [Chunk Alignment] Point-based ICP raised '{e_align}'; "
+                                        "proceeding with native camera transforms.",
+                                        flush=True,
+                                    )
+                        elif has_shared_cams:
+                            print(
+                                f"\n[Chunk Alignment] Registering {len(align_chunk_keys)} aligned chunks sharing camera "
+                                f"labels onto '{anchor_chunk.label}' (method=2)...",
+                                flush=True,
+                            )
+                            try:
+                                doc.alignChunks(
+                                    chunks=align_chunk_keys,
+                                    reference=ref_key,
+                                    method=2,
+                                    fit_scale=False,
+                                )
+                                print(
+                                    "  [Chunk Alignment] Camera/GPS-based chunk alignment (method=2) succeeded!",
                                     flush=True,
+                                )
+                            except Exception as e_cam:
+                                print(
+                                    f"  [Chunk Alignment] Camera-based registration raised '{e_cam}'; "
+                                    "falling back to Point-Based RANSAC ICP (method=0)...",
+                                    flush=True,
+                                )
+                                try:
+                                    doc.alignChunks(
+                                        chunks=align_chunk_keys,
+                                        reference=ref_key,
+                                        method=0,
+                                        fit_scale=True,
+                                        downscale=align_downscale,
+                                        keypoint_limit=keypoint_limit,
+                                    )
+                                    print(
+                                        "  [Chunk Alignment] Point-Based RANSAC ICP chunk alignment succeeded!",
+                                        flush=True,
+                                    )
+                                except Exception as e_align:
+                                    print(
+                                        f"  [Chunk Alignment] Point-based alignment raised '{e_align}'; "
+                                        "proceeding with native camera transforms.",
+                                        flush=True,
+                                    )
+                        elif has_shared_markers:
+                            print(
+                                f"\n[Chunk Alignment] Registering {len(align_chunk_keys)} aligned chunks via shared "
+                                f"markers onto '{anchor_chunk.label}' (method=1)...",
+                                flush=True,
+                            )
+                            try:
+                                doc.alignChunks(
+                                    chunks=align_chunk_keys,
+                                    reference=ref_key,
+                                    method=1,
+                                    fit_scale=False,
+                                )
+                                print(
+                                    "  [Chunk Alignment] Marker-based chunk alignment (method=1) succeeded!", flush=True
+                                )
+                            except Exception as e_mk:
+                                print(
+                                    f"  [Chunk Alignment] Marker-based registration raised '{e_mk}'; "
+                                    "proceeding with native camera transforms.",
+                                    flush=True,
+                                )
+                        elif chunks_georef:
+                            print(
+                                f"\n[Chunk Alignment] {len(align_chunk_keys)} disjoint georeferenced chunks detected; "
+                                "preserving native georeferenced transforms for merge.",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"\n[Chunk Alignment] Registering {len(align_chunk_keys)} unreferenced chunks onto anchor "
+                                f"'{anchor_chunk.label}' using Point-Based RANSAC ICP (method=0, fit_scale=True)...",
+                                flush=True,
+                            )
+                            try:
+                                doc.alignChunks(
+                                    chunks=align_chunk_keys,
+                                    reference=ref_key,
+                                    method=0,
+                                    fit_scale=True,
+                                    downscale=align_downscale,
+                                    keypoint_limit=keypoint_limit,
+                                )
+                                for sec_chunk in aligned_chunks:
+                                    if sec_chunk is anchor_chunk:
+                                        continue
+                                    for cam in getattr(sec_chunk, "cameras", None) or []:
+                                        if getattr(cam, "reference", None) is not None:
+                                            cam.reference.enabled = False
+                                print(
+                                    "  [Chunk Alignment] Point-Based RANSAC ICP chunk alignment succeeded!", flush=True
                                 )
                             except Exception as e_align:
                                 print(
@@ -2636,104 +2935,50 @@ def run_reconstruction(
                                     "proceeding with native camera transforms.",
                                     flush=True,
                                 )
-                    elif has_shared_markers:
-                        print(
-                            f"\n[Chunk Alignment] Registering {len(align_chunk_keys)} aligned chunks via shared "
-                            f"markers onto '{anchor_chunk.label}' (method=1)...",
-                            flush=True,
-                        )
-                        try:
-                            doc.alignChunks(
-                                chunks=align_chunk_keys,
-                                reference=ref_key,
-                                method=1,
-                                fit_scale=False,
-                            )
-                            print("  [Chunk Alignment] Marker-based chunk alignment (method=1) succeeded!", flush=True)
-                        except Exception as e_mk:
-                            print(
-                                f"  [Chunk Alignment] Marker-based registration raised '{e_mk}'; "
-                                "proceeding with native camera transforms.",
-                                flush=True,
-                            )
-                    elif chunks_georef:
-                        print(
-                            f"\n[Chunk Alignment] {len(align_chunk_keys)} disjoint georeferenced chunks detected; "
-                            "preserving native georeferenced transforms for merge.",
-                            flush=True,
-                        )
                     else:
                         print(
-                            f"\n[Chunk Alignment] Registering {len(align_chunk_keys)} unreferenced chunks onto anchor "
-                            f"'{anchor_chunk.label}' using Point-Based RANSAC ICP (method=0, fit_scale=True)...",
+                            f"\n[Chunk Alignment] Anchor chunk '{anchor_chunk.label}' is the only flight with aligned "
+                            "cameras; skipping chunk registration.",
                             flush=True,
                         )
-                        try:
-                            doc.alignChunks(
-                                chunks=align_chunk_keys,
-                                reference=ref_key,
-                                method=0,
-                                fit_scale=True,
-                                downscale=align_downscale,
-                                keypoint_limit=keypoint_limit,
-                            )
-                            for sec_chunk in aligned_chunks:
-                                if sec_chunk is anchor_chunk:
-                                    continue
-                                for cam in getattr(sec_chunk, "cameras", None) or []:
-                                    if getattr(cam, "reference", None) is not None:
-                                        cam.reference.enabled = False
-                            print("  [Chunk Alignment] Point-Based RANSAC ICP chunk alignment succeeded!", flush=True)
-                        except Exception as e_align:
-                            print(
-                                f"  [Chunk Alignment] Point-based alignment raised '{e_align}'; "
-                                "proceeding with native camera transforms.",
-                                flush=True,
-                            )
-                else:
+
                     print(
-                        f"\n[Chunk Alignment] Anchor chunk '{anchor_chunk.label}' is the only flight with aligned "
-                        "cameras; skipping chunk registration.",
+                        f"\n[Chunk Merging] Merging {len(merge_chunk_keys)} chunks "
+                        "into unified production reconstruction...",
                         flush=True,
                     )
+                    try:
+                        doc.mergeChunks(chunks=merge_chunk_keys, merge_tiepoints=True)
+                    except Exception as e_merge:
+                        print(
+                            f"  [Chunk Merging] Note: merge_tiepoints raised '{e_merge}'; merging camera transforms...",
+                            flush=True,
+                        )
+                        doc.mergeChunks(chunks=merge_chunk_keys, merge_tiepoints=False)
 
-                print(
-                    f"\n[Chunk Merging] Merging {len(merge_chunk_keys)} chunks "
-                    "into unified production reconstruction...",
-                    flush=True,
-                )
-                try:
-                    doc.mergeChunks(chunks=merge_chunk_keys, merge_tiepoints=True)
-                except Exception as e_merge:
+                    doc.chunk = doc.chunks[-1]
+                    chunk = doc.chunk
+                    chunk.label = "Production_Reconstruction"
+                    if not adaptive_fitting:
+                        zero_unstable_lens_params(chunk)
+                    _set_chunk_meta(chunk, "_autometashape_alignment_finalized", "1")
+                    for old_c in list(created_chunks):
+                        if old_c != chunk:
+                            try:
+                                doc.remove(old_c)
+                            except Exception:
+                                pass
+                    try:
+                        chunk.updateTransform()
+                    except Exception:
+                        pass
+                    aligned_total = sum(1 for cam in chunk.cameras if cam.transform and cam.enabled)
+                    enabled_total = sum(1 for cam in chunk.cameras if cam.enabled)
                     print(
-                        f"  [Chunk Merging] Note: merge_tiepoints raised '{e_merge}'; merging camera transforms...",
+                        f"  Successfully merged into '{chunk.label}' ({len(chunk.cameras)} cameras, "
+                        f"{aligned_total}/{enabled_total} aligned).",
                         flush=True,
                     )
-                    doc.mergeChunks(chunks=merge_chunk_keys, merge_tiepoints=False)
-
-                doc.chunk = doc.chunks[-1]
-                chunk = doc.chunk
-                chunk.label = "Production_Reconstruction"
-                if not adaptive_fitting:
-                    zero_unstable_lens_params(chunk)
-                _set_chunk_meta(chunk, "_autometashape_alignment_finalized", "1")
-                for old_c in list(created_chunks):
-                    if old_c != chunk:
-                        try:
-                            doc.remove(old_c)
-                        except Exception:
-                            pass
-                try:
-                    chunk.updateTransform()
-                except Exception:
-                    pass
-                aligned_total = sum(1 for cam in chunk.cameras if cam.transform and cam.enabled)
-                enabled_total = sum(1 for cam in chunk.cameras if cam.enabled)
-                print(
-                    f"  Successfully merged into '{chunk.label}' ({len(chunk.cameras)} cameras, "
-                    f"{aligned_total}/{enabled_total} aligned).",
-                    flush=True,
-                )
 
             else:
                 all_imgs = []
@@ -2808,6 +3053,38 @@ def run_reconstruction(
             has_dem_asset = bool(chunk and getattr(chunk, "elevation", None) is not None)
             has_ortho_asset = bool(chunk and getattr(chunk, "orthomosaic", None) is not None)
 
+            def _op_not_done(op_k: str) -> bool:
+                try:
+                    meta_obj = getattr(chunk, "meta", None) if chunk is not None else None
+                    if meta_obj is not None and op_k in meta_obj:
+                        return str(meta_obj[op_k]).strip() != "1"
+                except Exception:
+                    pass
+                return True
+
+            pending_pc_post = (
+                (
+                    bool(filter_point_confidence and filter_point_confidence > 0)
+                    and _op_not_done("_autometashape_done_pc_conf")
+                )
+                or (bool(classify_ground) and _op_not_done("_autometashape_done_classify_ground"))
+                or (bool(classify_points) and _op_not_done("_autometashape_done_classify_points"))
+            )
+            pending_mesh_post = (
+                (bool(close_holes) and _op_not_done("_autometashape_done_close_holes"))
+                or (bool(smooth_mesh) and _op_not_done("_autometashape_done_smooth_mesh"))
+                or (bool(decimate_mesh and decimate_mesh > 0) and _op_not_done("_autometashape_done_decimate_mesh"))
+            )
+            pending_tex_post = (
+                (bool(remove_lighting) and _op_not_done("_autometashape_done_remove_lighting"))
+                or (bool(calibrate_colors) and _op_not_done("_autometashape_done_calibrate_colors"))
+                or (
+                    (build_mesh or has_mesh)
+                    and bool(decimate_mesh and decimate_mesh > 0)
+                    and _op_not_done("_autometashape_done_decimate_mesh")
+                )
+            )
+
             # Release coordinator handle so remote workers never hit Win32 file lock contention on psx_out
             try:
                 doc.clear()
@@ -2816,9 +3093,11 @@ def run_reconstruction(
 
             u_align = align_photos and (not use_multi_chunk) and (not resumed)
             u_depth = build_depth_maps and not (resumed and has_depth)
-            u_pc = build_point_cloud and not (resumed and has_point_cloud)
-            u_mesh = build_mesh and not (resumed and has_mesh)
-            u_tex = build_texture and not (resumed and has_tex)
+            u_pc = (build_point_cloud and not (resumed and has_point_cloud)) or (
+                (build_point_cloud or has_point_cloud) and pending_pc_post
+            )
+            u_mesh = (build_mesh and not (resumed and has_mesh)) or ((build_mesh or has_mesh) and pending_mesh_post)
+            u_tex = build_texture and (build_mesh or has_mesh) and (not (resumed and has_tex) or pending_tex_post)
             u_dem = build_dem and not (resumed and has_dem_asset)
             u_ortho = build_orthomosaic and not (resumed and has_ortho_asset)
 
@@ -2938,7 +3217,7 @@ def run_reconstruction(
                     reference_skip_rows=reference_skip_rows,
                     reference_crs=reference_crs,
                     create_markers=create_markers,
-                    source_share=kwargs.get("source_share"),
+                    source_share=source_share or kwargs.get("source_share"),
                     source_rel=source_rel,
                     multi_chunk=multi_chunk,
                     chunk_align_method=chunk_align_method,
@@ -3054,10 +3333,6 @@ def run_reconstruction(
                     export_report,
                     build_tiled_model,
                     build_contours,
-                    smooth_mesh,
-                    bool(decimate_mesh and decimate_mesh > 0),
-                    calibrate_colors,
-                    remove_lighting,
                 ]
             )
             if not has_pending_work:
@@ -3649,6 +3924,17 @@ def run_reconstruction(
         except Exception:
             pass
 
+    def _clear_chunk_ops(target_ch: Any, op_keys: tuple[str, ...]) -> None:
+        try:
+            meta_obj = getattr(target_ch, "meta", None)
+            if meta_obj is not None:
+                for op_k in op_keys:
+                    meta_obj[op_k] = "0"
+        except Exception:
+            pass
+
+    mesh_decimated_this_run = False
+
     def _apply_point_cloud_postprocess(target_ch: Any, only_pending: bool = False) -> bool:
         changed = False
         if not target_ch or not target_ch.point_cloud:
@@ -3710,6 +3996,7 @@ def run_reconstruction(
         return changed
 
     def _apply_mesh_postprocess(target_ch: Any, only_pending: bool = False) -> bool:
+        nonlocal mesh_decimated_this_run
         changed = False
         if not target_ch or not target_ch.model:
             return False
@@ -3739,6 +4026,8 @@ def run_reconstruction(
             except TypeError:
                 target_ch.decimateModel(face_count=decimate_mesh)
             _mark_chunk_op_done(target_ch, "_autometashape_done_decimate_mesh")
+            _clear_chunk_ops(target_ch, ("_autometashape_done_remove_lighting",))
+            mesh_decimated_this_run = True
             changed = True
         return changed
 
@@ -3806,16 +4095,30 @@ def run_reconstruction(
                 flush=True,
             )
 
+            _clear_chunk_ops(
+                chunk,
+                (
+                    "_autometashape_done_pc_conf",
+                    "_autometashape_done_classify_ground",
+                    "_autometashape_done_classify_points",
+                ),
+            )
             _apply_point_cloud_postprocess(chunk, only_pending=False)
 
             chunk = _save_stage_checkpoint(psx_out)
             print(f"[CHECKPOINT] Saved dense point cloud checkpoint to: {psx_out}", flush=True)
+    elif _has_dense_points(chunk):
+        if _apply_point_cloud_postprocess(chunk, only_pending=True):
+            chunk = _save_stage_checkpoint(psx_out)
 
     build_errors: list[str] = []
 
     # Step 5: High-Precision Arbitrary Surface Meshing
     if not build_mesh:
-        print("\n[INFO] 3D Surface Meshing skipped by workflow selection.", flush=True)
+        if _has_valid_mesh(chunk) and _apply_mesh_postprocess(chunk, only_pending=True):
+            chunk = _save_stage_checkpoint(psx_out)
+        else:
+            print("\n[INFO] 3D Surface Meshing skipped by workflow selection.", flush=True)
     else:
         chunk = doc.chunk
         if resume and chunk.model is None:
@@ -3929,6 +4232,15 @@ def run_reconstruction(
                     finally:
                         Metashape.app.gpu_mask = restore_mask
                         print("  [Hardware] Restored GPU acceleration for texture baking.", flush=True)
+            _clear_chunk_ops(
+                chunk,
+                (
+                    "_autometashape_done_close_holes",
+                    "_autometashape_done_smooth_mesh",
+                    "_autometashape_done_decimate_mesh",
+                    "_autometashape_done_remove_lighting",
+                ),
+            )
             _apply_mesh_postprocess(chunk, only_pending=False)
 
             if chunk.model is not None:
@@ -3951,10 +4263,13 @@ def run_reconstruction(
     if not build_texture:
         print("\n[INFO] Texture Atlas generation skipped by workflow selection.", flush=True)
     current_pages = _get_model_texture_page_count(chunk.model)
+    pending_cal_colors = bool(calibrate_colors) and not _chunk_op_done(chunk, "_autometashape_done_calibrate_colors")
 
     if not build_texture or chunk.model is None:
         pass
-    elif current_pages == texture_pages and not rebake_texture:
+    elif (
+        current_pages == texture_pages and not rebake_texture and not pending_cal_colors and not mesh_decimated_this_run
+    ):
         emit_ipc_stage("texture", f"Reusing existing Texture Atlas ({current_pages} pages)")
         print(f"\n[6/7] Reusing existing Texture Atlas from checkpoint ({current_pages} pages).", flush=True)
         if remove_lighting and chunk.model and not _chunk_op_done(chunk, "_autometashape_done_remove_lighting"):
@@ -3979,6 +4294,12 @@ def run_reconstruction(
         elif rebake_texture:
             emit_ipc_stage("texture", f"Force re-baking Texture Atlas ({texture_pages} pages)")
             print(f"\n[6/7] Force re-baking texture atlas as requested ({texture_pages} pages)...", flush=True)
+        elif pending_cal_colors:
+            emit_ipc_stage("texture", f"Calibrating colors and re-baking Texture Atlas ({texture_pages} pages)")
+            print(
+                f"\n[6/7] Calibrating colors and re-baking texture atlas ({texture_pages} pages)...",
+                flush=True,
+            )
         else:
             emit_ipc_stage("texture", f"Baking {texture_pages}x 8192x8192 (8K) Texture Atlas")
             print(
@@ -3986,10 +4307,11 @@ def run_reconstruction(
                 flush=True,
             )
 
-        if calibrate_colors:
+        if calibrate_colors and (rebake_texture or not _chunk_op_done(chunk, "_autometashape_done_calibrate_colors")):
             print("\n[Color Calibration] Executing radiometric color & white balance calibration...", flush=True)
             try:
                 chunk.calibrateColors(source_data=Metashape.DataSource.ModelData, white_balance=True)
+                _mark_chunk_op_done(chunk, "_autometashape_done_calibrate_colors")
                 print("  Radiometric color calibration completed.", flush=True)
             except Exception as e_col:
                 print(f"  [WARNING] Color calibration issue: {e_col}. Continuing...", flush=True)
@@ -4041,6 +4363,7 @@ def run_reconstruction(
                 print(f"  [Texture] Texture baking exception: {e_tex_bake}", flush=True)
                 raise e_tex_bake
         print(f"  Texture baking finished in {(time.time() - t_tex) / 60:.2f} min.", flush=True)
+        _clear_chunk_ops(chunk, ("_autometashape_done_remove_lighting",))
 
         if remove_lighting and chunk.model:
             print(
@@ -4107,7 +4430,7 @@ def run_reconstruction(
                 tiled_fmt_key, (Metashape.TiledModelFormat.TiledModelFormatCesium, "tileset.json")
             )
             tiled_fmt, tiled_ext = tiled_fmt_tuple
-            if tiled_fmt_key == "cesium":
+            if tiled_ext == "tileset.json":
                 tiled_dir = os.path.join(output_dir, f"{project_name}_tiled_model")
                 os.makedirs(tiled_dir, exist_ok=True)
                 tiled_out = os.path.join(tiled_dir, "tileset.json")
@@ -4824,46 +5147,47 @@ def run_reconstruction(
             export_errors.append(f"Report:{e_rep}")
             print(f"  [7e/7] [WARNING] PDF Report export encountered an issue: {e_rep}. Continuing...", flush=True)
 
-    if not cluster_exported:
-        if export_glb and chunk.model is None:
-            export_attempted += 1
-            export_errors.append("GLB:missing mesh model")
-        if export_obj and chunk.model is None:
-            export_attempted += 1
-            export_errors.append("OBJ:missing mesh model")
-        if export_fbx and chunk.model is None:
-            export_attempted += 1
-            export_errors.append("FBX:missing mesh model")
-        if export_ply and chunk.model is None:
-            export_attempted += 1
-            export_errors.append("PLY:missing mesh model")
-        if export_dxf and chunk.model is None:
-            export_attempted += 1
-            export_errors.append("DXF:missing mesh model")
-        if export_dem and (not dem_exported_locally) and getattr(chunk, "elevation", None) is None:
-            export_attempted += 1
-            export_errors.append("DEM:missing elevation asset")
-        if export_ortho and (not ortho_exported_locally) and getattr(chunk, "orthomosaic", None) is None:
-            export_attempted += 1
-            export_errors.append("Ortho:missing orthomosaic asset")
-        if export_point_cloud and not _has_dense_points(chunk):
-            export_attempted += 1
-            export_errors.append("PointCloud:missing dense point cloud")
-        if export_tie_points and getattr(chunk, "tie_points", None) is None:
-            export_attempted += 1
-            export_errors.append("TiePoints:missing tie_points asset")
-        if (
-            build_contours
-            and (not contours_exported_ok)
-            and (not contours_export_err)
-            and getattr(chunk, "elevation", None) is None
-        ):
-            export_attempted += 1
-            export_errors.append("Contours:missing elevation asset")
+    if export_glb and chunk.model is None:
+        export_attempted += 1
+        export_errors.append("GLB:missing mesh model")
+    if export_obj and chunk.model is None:
+        export_attempted += 1
+        export_errors.append("OBJ:missing mesh model")
+    if export_fbx and chunk.model is None:
+        export_attempted += 1
+        export_errors.append("FBX:missing mesh model")
+    if export_ply and chunk.model is None:
+        export_attempted += 1
+        export_errors.append("PLY:missing mesh model")
+    if export_dxf and chunk.model is None:
+        export_attempted += 1
+        export_errors.append("DXF:missing mesh model")
+    if export_dem and (not dem_exported_locally) and getattr(chunk, "elevation", None) is None:
+        export_attempted += 1
+        export_errors.append("DEM:missing elevation asset")
+    if export_ortho and (not ortho_exported_locally) and getattr(chunk, "orthomosaic", None) is None:
+        export_attempted += 1
+        export_errors.append("Ortho:missing orthomosaic asset")
+    if export_point_cloud and not _has_dense_points(chunk):
+        export_attempted += 1
+        export_errors.append("PointCloud:missing dense point cloud")
+    if export_tie_points and getattr(chunk, "tie_points", None) is None:
+        export_attempted += 1
+        export_errors.append("TiePoints:missing tie_points asset")
+    if (
+        build_contours
+        and (not contours_exported_ok)
+        and (not contours_export_err)
+        and getattr(chunk, "elevation", None) is None
+    ):
+        export_attempted += 1
+        export_errors.append("Contours:missing elevation asset")
 
     if has_any_export and (not cluster_exported) and export_attempted > 0 and export_succeeded == 0:
         raise RuntimeError(f"All requested local deliverable exports failed: {'; '.join(export_errors)}")
-    if has_any_export and (not cluster_exported) and export_errors:
+    if export_errors:
+        if cluster_exported:
+            raise RuntimeError(f"Incomplete deliverable export (cluster + local): {'; '.join(export_errors)}")
         raise RuntimeError(
             f"Incomplete local deliverable export ({export_succeeded}/{export_attempted} succeeded): "
             f"{'; '.join(export_errors)}"

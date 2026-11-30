@@ -27,13 +27,13 @@ _SOURCE_DIR = os.path.join(_REPO_ROOT, "source")
 if _SOURCE_DIR not in sys.path:
     sys.path.insert(0, _SOURCE_DIR)
 
-from autometashape.cluster.abort import _split_host_port, abort_remote_worker
+from autometashape.cluster.abort import abort_remote_worker
 from autometashape.cluster.config import (
     DEFAULT_SERVER_CONFIG_FILENAME,
     DEFAULT_WORKER_CONFIG_FILENAME,
     load_cluster_config,
 )
-from autometashape.cluster.hardware import format_host_port, get_primary_lan_ip
+from autometashape.cluster.hardware import get_primary_lan_ip, resolve_cluster_server_address
 from autometashape.ipc.protocol import configure_utf8_stdio
 
 
@@ -101,16 +101,11 @@ def main() -> int:
 
     # Resolve coordinator host & shared root (check CLI -> env -> server_config -> worker_config)
     server_cfg = load_cluster_config(filename=DEFAULT_SERVER_CONFIG_FILENAME)
-    raw_server = args.server.strip()
-    if raw_server:
-        srv_ip, srv_port = _split_host_port(raw_server, 5840)
-        server_host = format_host_port(srv_ip, srv_port)
-    elif server_cfg.get("host") and server_cfg.get("host") != "0.0.0.0":
-        srv_ip, srv_port = _split_host_port(str(server_cfg["host"]), int(server_cfg.get("port", 5840) or 5840))
-        server_host = format_host_port(srv_ip, srv_port)
-    else:
-        lan_ip = get_primary_lan_ip()
-        server_host = format_host_port(lan_ip, 5840)
+    server_host = resolve_cluster_server_address(
+        cli_server=args.server,
+        config=server_cfg,
+        lan_ip_fn=get_primary_lan_ip,
+    )
 
     shared_root = args.root.strip()
     if not shared_root:

@@ -70,6 +70,10 @@ EXPORT_TAG_MAP: dict[str, tuple[str, str]] = {
 }
 
 _ACTIVE_STATUS_FILE: str | None = None
+_ACTIVE_RUN_ID: str | None = None
+_INITIAL_COMPLETED_SNAPSHOT: dict[str, Any] | None = None
+_TARGET_STATUS_PATH: str | None = None
+_SNAPSHOT_CAPTURED: bool = False
 _SIDECAR_LOCK = threading.RLock()
 
 
@@ -100,14 +104,49 @@ def _sanitized_host_tag() -> str:
     return re.sub(r"[^0-9A-Za-z_-]", "_", raw)[:24] or "node"
 
 
-def set_active_status_file(path: str | None) -> None:
+def set_active_status_file(
+    path: str | None,
+    *,
+    run_id: str | None = None,
+    initial_completed_snapshot: dict[str, Any] | None = None,
+    target_status_path: str | None = None,
+) -> None:
     """Set the active status sidecar JSON file path for worker IPC telemetry.
 
     Args:
         path: Absolute or relative file path to the status sidecar JSON, or None.
+        run_id: Optional unique execution run token for stale-worker overwrite protection.
+        initial_completed_snapshot: Snapshot of target completed status taken at run start.
+        target_status_path: Optional shared target status JSON path checked during local scratch runs.
     """
-    global _ACTIVE_STATUS_FILE
+    global _ACTIVE_STATUS_FILE, _ACTIVE_RUN_ID, _INITIAL_COMPLETED_SNAPSHOT, _TARGET_STATUS_PATH, _SNAPSHOT_CAPTURED
     _ACTIVE_STATUS_FILE = path
+    _ACTIVE_RUN_ID = run_id
+    _INITIAL_COMPLETED_SNAPSHOT = initial_completed_snapshot
+    _TARGET_STATUS_PATH = target_status_path
+    _SNAPSHOT_CAPTURED = run_id is not None
+
+
+def _is_active_sidecar_superseded() -> bool:
+    """Return True if a newer completed run has already superseded the active sidecar target."""
+    if not (_SNAPSHOT_CAPTURED and _ACTIVE_RUN_ID):
+        return False
+    from autometashape.cluster.staging import is_superseded_by_newer_completion
+
+    checked_paths: list[str] = []
+    for cand in (_ACTIVE_STATUS_FILE, _TARGET_STATUS_PATH):
+        if cand and cand not in checked_paths:
+            checked_paths.append(cand)
+    for cand in checked_paths:
+        superseded, _reason = is_superseded_by_newer_completion(
+            os.path.dirname(os.path.abspath(cand)),
+            _INITIAL_COMPLETED_SNAPSHOT,
+            run_id=_ACTIVE_RUN_ID,
+            status_path=cand,
+        )
+        if superseded:
+            return True
+    return False
 
 
 def _write_status_sidecar_atomic(status_path: str, data: dict) -> None:
@@ -148,19 +187,19 @@ def emit_ipc_stage(stage_key: str, description: str, progress: float = 0.0) -> N
     """
     safe_desc = re.sub(r"[\r\n]+", " ", str(description)).strip()
     _safe_print(f"{IPC_SENTINEL_PREFIX}{stage_key}:{safe_desc}{IPC_SENTINEL_SUFFIX}")
-    global _ACTIVE_STATUS_FILE
-    if _ACTIVE_STATUS_FILE:
-        _write_status_sidecar_atomic(
-            _ACTIVE_STATUS_FILE,
-            {
-                "stage_key": stage_key,
-                "stage_desc": safe_desc,
-                "progress": float(progress),
-                "worker_node": socket.gethostname(),
-                "status": "running",
-                "timestamp": time.time(),
-            },
-        )
+    global _ACTIVE_STATUS_FILE, _ACTIVE_RUN_ID
+    if _ACTIVE_STATUS_FILE and not _is_active_sidecar_superseded():
+        payload: dict[str, Any] = {
+            "stage_key": stage_key,
+            "stage_desc": safe_desc,
+            "progress": float(progress),
+            "worker_node": socket.gethostname(),
+            "status": "running",
+            "timestamp": time.time(),
+        }
+        if _ACTIVE_RUN_ID:
+            payload["run_id"] = _ACTIVE_RUN_ID
+        _write_status_sidecar_atomic(_ACTIVE_STATUS_FILE, payload)
 
 
 def emit_ipc_event(sentinel: str) -> None:
@@ -171,31 +210,29 @@ def emit_ipc_event(sentinel: str) -> None:
     """
     token = str(sentinel).strip()
     _safe_print(sentinel)
-    global _ACTIVE_STATUS_FILE
-    if _ACTIVE_STATUS_FILE and token == IPC_COMPLETE:
-        _write_status_sidecar_atomic(
-            _ACTIVE_STATUS_FILE,
-            {
+    global _ACTIVE_STATUS_FILE, _ACTIVE_RUN_ID
+    if _ACTIVE_STATUS_FILE and token in (IPC_COMPLETE, IPC_PAUSE_CROP) and not _is_active_sidecar_superseded():
+        if token == IPC_COMPLETE:
+            payload: dict[str, Any] = {
                 "stage_key": "complete",
                 "stage_desc": "Pipeline Complete",
                 "progress": 100.0,
                 "worker_node": socket.gethostname(),
                 "status": "completed",
                 "timestamp": time.time(),
-            },
-        )
-    elif _ACTIVE_STATUS_FILE and token == IPC_PAUSE_CROP:
-        _write_status_sidecar_atomic(
-            _ACTIVE_STATUS_FILE,
-            {
+            }
+        else:
+            payload = {
                 "stage_key": "paused",
                 "stage_desc": "Paused awaiting operator manual crop confirmation",
                 "progress": 0.0,
                 "worker_node": socket.gethostname(),
                 "status": "paused",
                 "timestamp": time.time(),
-            },
-        )
+            }
+        if _ACTIVE_RUN_ID:
+            payload["run_id"] = _ACTIVE_RUN_ID
+        _write_status_sidecar_atomic(_ACTIVE_STATUS_FILE, payload)
 
 
 def emit_ipc_error(stage_key: str, error_message: str) -> None:
@@ -208,20 +245,20 @@ def emit_ipc_error(stage_key: str, error_message: str) -> None:
     safe_err = re.sub(r"[\r\n]+", " ", str(error_message)).strip()
     err_line = f"[ERROR] Pipeline error in stage '{stage_key}': {safe_err}"
     _safe_print(err_line, file=sys.stderr)
-    global _ACTIVE_STATUS_FILE
-    if _ACTIVE_STATUS_FILE:
-        _write_status_sidecar_atomic(
-            _ACTIVE_STATUS_FILE,
-            {
-                "stage_key": stage_key,
-                "stage_desc": f"Error: {safe_err}",
-                "progress": 0.0,
-                "worker_node": socket.gethostname(),
-                "status": "error",
-                "error": safe_err,
-                "timestamp": time.time(),
-            },
-        )
+    global _ACTIVE_STATUS_FILE, _ACTIVE_RUN_ID
+    if _ACTIVE_STATUS_FILE and not _is_active_sidecar_superseded():
+        payload: dict[str, Any] = {
+            "stage_key": stage_key,
+            "stage_desc": f"Error: {safe_err}",
+            "progress": 0.0,
+            "worker_node": socket.gethostname(),
+            "status": "error",
+            "error": safe_err,
+            "timestamp": time.time(),
+        }
+        if _ACTIVE_RUN_ID:
+            payload["run_id"] = _ACTIVE_RUN_ID
+        _write_status_sidecar_atomic(_ACTIVE_STATUS_FILE, payload)
 
 
 def parse_ipc_line(line: str, mode: str = "recon") -> tuple[str, str] | None:

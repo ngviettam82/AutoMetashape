@@ -308,6 +308,15 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
         fallback_port = 5840
     if str(raw_host or "").strip():
         host, parsed_port = cu.split_host_port(str(raw_host).strip(), default_port=fallback_port)
+        if host in ("0.0.0.0", "::"):
+            host, parsed_port = cu.split_host_port(
+                cu.resolve_cluster_server_address(
+                    cli_server=str(raw_host).strip(),
+                    default_port=fallback_port,
+                    lan_ip_fn=cu.get_primary_lan_ip,
+                ),
+                default_port=fallback_port,
+            )
         port = args.port if args.port is not None else str(parsed_port)
     else:
         host = ""
@@ -378,6 +387,29 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
             default_cpu=cpu_enable,
             default_gpu=suggested_gpu,
         )
+        raw_wiz_port = str(port or "5840").strip()
+        try:
+            eff_wiz_port = int(raw_wiz_port)
+            if not (1 <= eff_wiz_port <= 65535):
+                eff_wiz_port = 5840
+        except (ValueError, TypeError):
+            eff_wiz_port = 5840
+        raw_wiz_host = str(host or "").strip()
+        if raw_wiz_host:
+            host, parsed_wiz_port = cu.split_host_port(raw_wiz_host, default_port=eff_wiz_port)
+            if host in ("0.0.0.0", "::"):
+                host, parsed_wiz_port = cu.split_host_port(
+                    cu.resolve_cluster_server_address(
+                        cli_server=raw_wiz_host,
+                        default_port=eff_wiz_port,
+                        lan_ip_fn=cu.get_primary_lan_ip,
+                    ),
+                    default_port=eff_wiz_port,
+                )
+            port = str(parsed_wiz_port)
+        else:
+            host = cu.get_primary_lan_ip()
+            port = str(eff_wiz_port)
         should_auto_persist = should_save
         if target_gpu_mask and target_gpu_mask.lower() not in ("auto", "default", "none", ""):
             explicit_gpu_mask = target_gpu_mask
@@ -573,6 +605,10 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
             target_dir = os.path.join(user_profile, "Documents", "AutoMetashape")
 
     worker_env["AUTOMETASHAPE_DIR"] = target_dir
+    if source_root:
+        worker_env["AUTOMETASHAPE_SOURCE_ROOT"] = source_root
+    else:
+        worker_env.pop("AUTOMETASHAPE_SOURCE_ROOT", None)
     if is_manual_override and explicit_gpu_mask is not None:
         worker_env["AUTOMETASHAPE_EXPLICIT_GPU_MASK"] = explicit_gpu_mask
     else:

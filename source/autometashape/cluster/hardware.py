@@ -726,11 +726,25 @@ def detect_gpu_devices() -> list[dict[str, Any]]:
     return []
 
 
+def _sanitize_port(port: Any, default: int = 5840) -> int:
+    try:
+        if isinstance(port, bool) or port is None:
+            return default
+        raw = str(port).strip()
+        if not raw:
+            return default
+        num = int(raw)
+        return num if 1 <= num <= 65535 else default
+    except (TypeError, ValueError):
+        return default
+
+
 def split_host_port(server_host: str, default_port: int = 5840) -> tuple[str, int]:
     """Parse ``host[:port]``, ``[ipv6]:port``, or bare ``ipv6`` without mangling IPv6 colons."""
+    def_p = _sanitize_port(default_port, 5840)
     raw = str(server_host or "").strip()
     if not raw:
-        return "127.0.0.1", int(default_port)
+        return "127.0.0.1", def_p
     if raw.startswith("[") and "]" in raw:
         end = raw.index("]")
         host = raw[1:end].strip() or "127.0.0.1"
@@ -739,36 +753,85 @@ def split_host_port(server_host: str, default_port: int = 5840) -> tuple[str, in
             pnum = int(rest[1:])
             if 1 <= pnum <= 65535:
                 return host, pnum
-        return host, int(default_port)
+        return host, def_p
     # Only split host:port when not a bare IPv6 address
     try:
         ipaddress.ip_address(raw)
-        return raw, int(default_port)
+        return raw, def_p
     except ValueError:
         pass
     if raw.count(":") == 1:
         h, p = raw.rsplit(":", 1)
-        if h.strip() and p.strip().isdigit():
+        clean_h = h.strip() or "127.0.0.1"
+        if p.strip().isdigit():
             pnum = int(p.strip())
             if 1 <= pnum <= 65535:
-                return h.strip(), pnum
-    return raw, int(default_port)
+                return clean_h, pnum
+        return clean_h, def_p
+    return raw, def_p
 
 
 def format_host_port(host: str, port: int | str = 5840) -> str:
     """Format host and port with bracketed IPv6 support (e.g. ``[::1]:5840``)."""
     clean_raw = str(host or "").strip()
-    try:
-        def_p = int(str(port).strip()) if port is not None and str(port).strip() else 5840
-    except (ValueError, TypeError):
-        def_p = 5840
+    def_p = _sanitize_port(port, 5840)
     clean, parsed_p = split_host_port(clean_raw, default_port=def_p) if clean_raw else ("", def_p)
     has_port = clean_raw and (
         (":" in clean_raw and not clean_raw.startswith("[") and clean_raw.count(":") == 1) or "]:" in clean_raw
     )
-    port_num = parsed_p if has_port else def_p
-    port_str = str(port_num or 5840)
+    port_num = _sanitize_port(parsed_p, def_p) if has_port else def_p
+    port_str = str(port_num)
     return f"[{clean}]:{port_str}" if ":" in clean else f"{clean}:{port_str}"
+
+
+def resolve_cluster_server_address(
+    cli_server: str = "",
+    config: dict[str, Any] | None = None,
+    default_port: int = 5840,
+    lan_ip_fn: Any = None,
+) -> str:
+    """Resolve a connectable ``host:port`` / ``[ipv6]:port`` address from CLI, config, or LAN IP."""
+    try:
+        def_port = int(default_port) if not isinstance(default_port, bool) else 5840
+        if not (1 <= def_port <= 65535):
+            def_port = 5840
+    except (TypeError, ValueError):
+        def_port = 5840
+
+    def _resolve_wildcard(host: str, port: int) -> str:
+        clean_h = (host or "").strip()
+        if clean_h == "::":
+            return format_host_port("::1", port)
+        if clean_h in ("", "0.0.0.0"):
+            ip_getter = lan_ip_fn if callable(lan_ip_fn) else get_primary_lan_ip
+            lan_ip = str(ip_getter() or "").strip()
+            if lan_ip and lan_ip not in ("127.0.0.1", "0.0.0.0", "::"):
+                return format_host_port(lan_ip, port)
+            return format_host_port("127.0.0.1", port)
+        return format_host_port(clean_h, port)
+
+    raw_cli = str(cli_server or "").strip()
+    if raw_cli:
+        host, port = split_host_port(raw_cli, default_port=def_port)
+        return _resolve_wildcard(host, port)
+
+    cfg = config if isinstance(config, dict) else {}
+    raw_cfg_port = cfg.get("port", def_port)
+    cfg_port = def_port
+    if raw_cfg_port is not None and not isinstance(raw_cfg_port, bool):
+        try:
+            parsed_p = int(str(raw_cfg_port).strip())
+            if 1 <= parsed_p <= 65535:
+                cfg_port = parsed_p
+        except (TypeError, ValueError):
+            pass
+
+    raw_cfg_host = str(cfg.get("host") or "").strip()
+    if raw_cfg_host:
+        host, port = split_host_port(raw_cfg_host, default_port=cfg_port)
+        return _resolve_wildcard(host, port)
+
+    return _resolve_wildcard("", cfg_port)
 
 
 def normalize_rpc_list_response(resp: Any, key: str) -> list[dict[str, Any]]:
@@ -796,8 +859,12 @@ def normalize_rpc_list_response(resp: Any, key: str) -> list[dict[str, Any]]:
 
 def connect_network_client(client: Any, host: str, port: int | str = 5840) -> Any:
     """Connect a Metashape NetworkClient cleanly, with 1-arg string fallback."""
-    port_num = int(port) if port is not None and str(port).strip() else 5840
+    port_num = _sanitize_port(port, 5840)
     clean_host, port_num = split_host_port(str(host or "").strip(), default_port=port_num)
+    if clean_host in ("", "0.0.0.0"):
+        clean_host = "127.0.0.1"
+    elif clean_host == "::":
+        clean_host = "::1"
     try:
         client.connect(clean_host, port_num)
     except TypeError:
@@ -824,7 +891,15 @@ def generate_worker_bat_content(
     target_port = target_port or "5840"
     if not target_port.isdigit() or not (1 <= int(target_port) <= 65535):
         raise ValueError(f"Invalid worker port: {target_port!r}")
-    host_port = format_host_port(raw_host, target_port)
+    parsed_h, parsed_p = split_host_port(raw_host, default_port=int(target_port))
+    if parsed_h in ("", "0.0.0.0", "::"):
+        host_port = resolve_cluster_server_address(
+            cli_server="",
+            default_port=parsed_p,
+            lan_ip_fn=get_primary_lan_ip,
+        )
+    else:
+        host_port = format_host_port(raw_host, target_port)
     cpu_flag_val = 1 if int(cpu_enable) else 0
     target_root = root_path.strip()
     if _BATCH_UNSAFE_CHARS_RE.search(target_root):
@@ -952,12 +1027,47 @@ def normalize_unicode_path(path: str) -> str:
 def test_tcp_connection(host: str, port: int, timeout: float = 3.0) -> bool:
     """Test TCP socket reachability to target cluster host and port (IPv4/IPv6 safe)."""
     try:
+        if isinstance(port, bool) or port is None:
+            return False
+        raw = str(host or "").strip()
+        if not raw:
+            return False
         port_num = int(port)
-        clean_host, parsed_port = split_host_port(str(host or "").strip(), default_port=port_num)
-        eff_port = port_num if port_num else parsed_port
+        clean_host = raw
+        eff_port = port_num
+        if raw.startswith("[") and "]" in raw:
+            end = raw.index("]")
+            clean_host = raw[1:end].strip()
+            rest = raw[end + 1 :].strip()
+            if rest:
+                if not (rest.startswith(":") and rest[1:].isdigit()):
+                    return False
+                eff_port = int(rest[1:])
+        else:
+            is_bare_ipv6 = False
+            try:
+                ipaddress.ip_address(raw)
+                is_bare_ipv6 = ":" in raw
+            except ValueError:
+                pass
+            if not is_bare_ipv6 and ":" in raw:
+                if raw.count(":") != 1:
+                    return False
+                h_part, p_part = raw.rsplit(":", 1)
+                clean_host = h_part.strip()
+                p_clean = p_part.strip()
+                if not p_clean.isdigit():
+                    return False
+                eff_port = int(p_clean)
+        if not clean_host or not (1 <= eff_port <= 65535):
+            return False
+        if clean_host == "0.0.0.0":
+            clean_host = "127.0.0.1"
+        elif clean_host == "::":
+            clean_host = "::1"
         with socket.create_connection((clean_host, eff_port), timeout=timeout):
             return True
-    except (socket.timeout, OSError, ValueError):
+    except (socket.timeout, OSError, ValueError, TypeError):
         return False
 
 

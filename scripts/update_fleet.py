@@ -29,7 +29,7 @@ except ImportError:
 
 from autometashape.cluster.abort import _split_host_port
 from autometashape.cluster.config import load_cluster_config
-from autometashape.cluster.hardware import find_metashape_path, format_host_port, get_primary_lan_ip
+from autometashape.cluster.hardware import find_metashape_path, get_primary_lan_ip, resolve_cluster_server_address
 from autometashape.cluster.updater import (
     DEFAULT_REPO_ARCHIVE_URL,
     _extract_host_ip,
@@ -139,16 +139,9 @@ def main() -> int:
 
     # Resolve host (CLI -> server_config.json -> primary LAN IP)
     raw_host = args.host.strip()
-    if not raw_host:
-        sc_host = load_cluster_config(filename="server_config.json")
-        if sc_host.get("host") and sc_host.get("host") != "0.0.0.0":
-            srv_ip, srv_port = _split_host_port(str(sc_host["host"]), int(sc_host.get("port", 5840) or 5840))
-        else:
-            lan_ip = get_primary_lan_ip()
-            srv_ip, srv_port = (lan_ip if lan_ip != "127.0.0.1" else "127.0.0.1"), 5840
-    else:
-        srv_ip, srv_port = _split_host_port(raw_host, 5840)
-    host = format_host_port(srv_ip, srv_port)
+    sc_host = None if raw_host else load_cluster_config(filename="server_config.json")
+    host = resolve_cluster_server_address(cli_server=raw_host, config=sc_host, lan_ip_fn=get_primary_lan_ip)
+    srv_ip, srv_port = _split_host_port(host, 5840)
 
     print("=" * 72)
     print("  AutoMetashape Autonomous Worker Fleet Remote Updater")

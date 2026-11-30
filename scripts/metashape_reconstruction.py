@@ -350,7 +350,7 @@ if __name__ == "__main__" and not _DELEGATED:
             args.images,
             sample_size=50,
             output_dir=args.output,
-            exclude_folders=getattr(args, "exclude_folders", ""),
+            exclude_folders=getattr(args, "exclude_folders", "") or None,
         )
         plan = derive_pro_photogrammetry_plan(physics)
         print_pro_engineering_report(physics, plan)
@@ -392,8 +392,9 @@ if __name__ == "__main__" and not _DELEGATED:
                 build_mesh=args.build_mesh,
                 build_texture=args.build_texture,
                 rebake_texture=args.rebake_texture,
-                pro_mode=args.pro or args.preset == "pro",
+                pro_mode=args.pro or args.preset in ("pro", "building"),
                 preset=args.preset,
+                auto_params=getattr(args, "auto", False),
                 crop_method=args.crop_method,
                 crop_padding=args.crop_padding,
                 min_quality=args.min_quality,

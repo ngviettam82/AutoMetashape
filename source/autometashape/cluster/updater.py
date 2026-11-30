@@ -227,29 +227,74 @@ def mirror_directory_with_prune(
     copied = 0
     pruned = 0
 
-    # 1. Walk src_dir and copy/overwrite files (skipping protected top-level dirs & signal files)
+    from autometashape.cluster.staging import (
+        _ensure_safe_dest_dir,
+        _is_safe_real_subdir,
+        _norm_resolved_path,
+        _rmtree_safe_local,
+        _safe_norm_realpath,
+        _unlink_link_or_junction,
+    )
+
+    dst_root_real = _safe_norm_realpath(dest_dir)
+    src_root_real = _safe_norm_realpath(src_dir)
+    seen_src: set[str] = {src_root_real}
+
+    # 1. Walk src_dir and copy/overwrite files (skipping protected top-level dirs, cycles, & junctions)
     for root, dirs, files in os.walk(src_dir):
-        if os.path.abspath(root) == os.path.abspath(src_dir):
-            dirs[:] = [d for d in dirs if d.lower() not in protected_dirs_lower]
+        at_src_top = os.path.normcase(os.path.abspath(root)) == os.path.normcase(os.path.abspath(src_dir))
+        cur_src_real = _safe_norm_realpath(root)
+        kept_src_dirs: list[str] = []
+        for d in sorted(dirs):
+            if at_src_top and d.lower() in protected_dirs_lower:
+                continue
+            d_path = os.path.join(root, d)
+            if _is_safe_real_subdir(cur_src_real, src_root_real, d, d_path, seen_src):
+                kept_src_dirs.append(d)
+        dirs[:] = kept_src_dirs
         for f in files:
             if f.lower() in protected_signals_lower:
                 continue
             src_file = os.path.join(root, f)
+            if os.path.islink(src_file):
+                continue
             rel = os.path.relpath(src_file, src_dir)
             parts = rel.replace("\\", "/").split("/")
             if parts and parts[0].lower() in protected_dirs_lower:
                 continue
             src_rel_files_norm.add(os.path.normcase(rel))
-            dst_file = os.path.join(dest_dir, rel)
-            os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+            rel_dir = os.path.dirname(rel)
+            target_dir = _ensure_safe_dest_dir(dest_dir, dst_root_real, rel_dir)
+            dst_file = os.path.join(target_dir, os.path.basename(rel))
+            if os.path.islink(dst_file):
+                _unlink_link_or_junction(dst_file)
+            elif os.path.isdir(dst_file):
+                target_dir_real = _safe_norm_realpath(target_dir)
+                expected_df_real = _norm_resolved_path(os.path.join(target_dir_real, os.path.basename(rel)))
+                _rmtree_safe_local(dst_file, dst_root_real, expected_real=expected_df_real)
             # Never overwrite machine-local config if it already exists
             if f.lower() in protected_lower and os.path.isfile(dst_file):
                 continue
             _copy2_with_retry(src_file, dst_file)
             copied += 1
 
-    # 2. Walk dest_dir and prune obsolete repository files
-    for root, dirs, files in os.walk(dest_dir, topdown=False):
+    # 2. Walk dest_dir top-down with canonical containment/cycle guards, pruning obsolete files & empty dirs
+    seen_dst: set[str] = {dst_root_real}
+    visited_prune_dirs: list[str] = []
+
+    for root, dirs, files in os.walk(dest_dir, topdown=True):
+        at_dst_top = os.path.normcase(os.path.abspath(root)) == os.path.normcase(os.path.abspath(dest_dir))
+        cur_dst_real = _safe_norm_realpath(root)
+        kept_dst_dirs: list[str] = []
+        for d in sorted(dirs):
+            if (at_dst_top and d.lower() in protected_dirs_lower) or d.lower() == "__pycache__":
+                continue
+            d_path = os.path.join(root, d)
+            if _is_safe_real_subdir(cur_dst_real, dst_root_real, d, d_path, seen_dst):
+                kept_dst_dirs.append(d)
+                visited_prune_dirs.append(d_path)
+        dirs[:] = kept_dst_dirs
+
         for f in files:
             dst_file = os.path.join(root, f)
             rel = os.path.relpath(dst_file, dest_dir)
@@ -270,18 +315,17 @@ def mirror_directory_with_prune(
                 except Exception:
                     pass
 
-        # Remove empty directories (except protected ones)
-        for d in dirs:
-            dir_path = os.path.join(root, d)
-            rel_d = os.path.relpath(dir_path, dest_dir)
-            d_parts = rel_d.replace("\\", "/").split("/")
-            if d_parts and d_parts[0].lower() in protected_dirs_lower:
-                continue
-            try:
-                if os.path.exists(dir_path) and not os.listdir(dir_path):
-                    os.rmdir(dir_path)
-            except Exception:
-                pass
+    # Remove empty directories bottom-up (except protected ones)
+    for dir_path in reversed(visited_prune_dirs):
+        rel_d = os.path.relpath(dir_path, dest_dir)
+        d_parts = rel_d.replace("\\", "/").split("/")
+        if d_parts and d_parts[0].lower() in protected_dirs_lower:
+            continue
+        try:
+            if os.path.exists(dir_path) and not os.listdir(dir_path):
+                os.rmdir(dir_path)
+        except Exception:
+            pass
 
     return copied, pruned
 
@@ -1218,6 +1262,39 @@ def update_all_workers_parallel(
     if not workers:
         return []
 
+    initial_workers = list(workers)
+    initial_count_by_host: dict[str, int] = {}
+    initial_workers_by_host: dict[str, list[dict]] = {}
+    for w_init in initial_workers:
+        h_init = str(w_init.get("hostname", "")).strip().lower()
+        if h_init:
+            initial_count_by_host[h_init] = initial_count_by_host.get(h_init, 0) + 1
+            initial_workers_by_host.setdefault(h_init, []).append(w_init)
+
+    def _safe_list_workers(fallback: list[dict]) -> list[dict]:
+        try:
+            res = list_online_workers(client)
+            return res if res is not None else fallback
+        except Exception:
+            return fallback
+
+    def _count_hosts(wlist: list[dict], ready_only: bool = False) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for item in wlist:
+            hk = str(item.get("hostname", "")).strip().lower()
+            if not hk:
+                continue
+            if ready_only and str(item.get("state", "")).lower() not in ("ready", ""):
+                continue
+            counts[hk] = counts.get(hk, 0) + 1
+        return counts
+
+    def _has_missing_hosts(wlist: list[dict]) -> bool:
+        if not initial_count_by_host:
+            return False
+        cur_counts = _count_hosts(wlist, ready_only=False)
+        return any(cur_counts.get(h, 0) < cnt for h, cnt in initial_count_by_host.items())
+
     # 1. Stage fresh update payload once BEFORE pausing any batches or workers
     staged_zip = stage_cluster_update_payload(shared_root, repo_url, force_refresh=True)
     if not staged_zip:
@@ -1253,22 +1330,28 @@ def update_all_workers_parallel(
     worker_batches: list[dict] = []
 
     try:
-        # 2. Pause queued batches (if force or before dispatch) and abort active tasks on busy workers
-        if force:
-            if hasattr(client, "batchList"):
-                try:
-                    for b in normalize_rpc_list_response(client.batchList(), "batches"):
-                        bid = b.get("batch_id")
-                        bstate = str(b.get("state", "")).lower()
-                        if bid is not None and bstate in ("queued", "pending", "submitted") and not b.get("paused"):
-                            if hasattr(client, "setBatchPaused"):
-                                client.setBatchPaused(bid, True)
-                                paused_existing_batches.append(bid)
-                        elif bid is not None and bstate in ("inprogress", "running", "active") and not b.get("aborted"):
-                            _safe_abort_batch(client, bid, is_paused=bool(b.get("paused")))
-                except Exception:
-                    pass
+        # 2. Always pause queued batches before isolating workers so unpaused workers cannot steal
+        # production work; only abort active batches when force=True.
+        if hasattr(client, "batchList"):
+            try:
+                for b in normalize_rpc_list_response(client.batchList(), "batches"):
+                    bid = b.get("batch_id")
+                    bstate = str(b.get("state", "")).lower()
+                    if bid is not None and bstate in ("queued", "pending", "submitted") and not b.get("paused"):
+                        if hasattr(client, "setBatchPaused"):
+                            client.setBatchPaused(bid, True)
+                            paused_existing_batches.append(bid)
+                    elif (
+                        force
+                        and bid is not None
+                        and bstate in ("inprogress", "running", "active")
+                        and not b.get("aborted")
+                    ):
+                        _safe_abort_batch(client, bid, is_paused=bool(b.get("paused")))
+            except Exception:
+                pass
 
+        if force:
             # Await workers to transition to ready (only poll if any worker was busy)
             if any(str(w.get("state", "")).lower() not in ("ready", "") for w in workers):
                 t0 = time.time()
@@ -1278,18 +1361,28 @@ def update_all_workers_parallel(
                         fresh = list_online_workers(client)
                     except Exception:
                         continue
-                    if fresh and all(str(w.get("state", "")).lower() in ("ready", "") for w in fresh):
+                    fresh_ready_counts = _count_hosts(fresh, ready_only=True) if fresh else {}
+                    all_initial_ready = not initial_count_by_host or all(
+                        fresh_ready_counts.get(h, 0) >= cnt for h, cnt in initial_count_by_host.items()
+                    )
+                    if (
+                        fresh
+                        and all_initial_ready
+                        and all(str(w.get("state", "")).lower() in ("ready", "") for w in fresh)
+                    ):
                         workers = fresh
                         break
 
                 # Workers blocked inside C++ RunScript ignore abortBatch; send watchdog .abort FIRST
                 # and only fall back to quitWorker after grace window (avoids double-restart race).
-                still_busy = [
-                    w for w in list_online_workers(client) if str(w.get("state", "")).lower() not in ("ready", "")
-                ]
+                post_abort_workers = _safe_list_workers([])
+                probe_workers = post_abort_workers or workers
+                if post_abort_workers and not _has_missing_hosts(post_abort_workers):
+                    workers = post_abort_workers
+                still_busy = [w for w in probe_workers if str(w.get("state", "")).lower() not in ("ready", "")]
+                dispatched_sigs: dict[str, str] = {}
                 if still_busy:
                     pre_ids_by_host: dict[str, set[Any]] = {}
-                    dispatched_sigs: dict[str, str] = {}
                     for bw in still_busy:
                         bwid = bw.get("worker_id")
                         bhname = str(bw.get("hostname", "")).strip()
@@ -1317,59 +1410,106 @@ def update_all_workers_parallel(
                                 continue
                             remaining = []
                             for bkey, pre_ids in pre_ids_by_host.items():
-                                has_fresh_ready = any(
-                                    str(w.get("hostname", "")).strip().lower() == bkey
+                                fresh_ready_for_host = [
+                                    w
+                                    for w in fresh
+                                    if str(w.get("hostname", "")).strip().lower() == bkey
                                     and str(w.get("state", "")).lower() in ("ready", "")
                                     and (w.get("worker_id") is None or w.get("worker_id") not in pre_ids)
-                                    for w in fresh
-                                )
-                                if not has_fresh_ready:
+                                ]
+                                if len(fresh_ready_for_host) < initial_count_by_host.get(bkey, 1):
                                     remaining.append(bkey)
-                            if not remaining:
+                            if not remaining and not _has_missing_hosts(fresh):
                                 workers = fresh
                                 break
 
-                    # Fallback quitWorker ONLY for nodes still busy after watchdog grace window
-                    still_stuck = [
-                        w for w in list_online_workers(client) if str(w.get("state", "")).lower() not in ("ready", "")
-                    ]
-                    if still_stuck and hasattr(client, "quitWorker"):
-                        for bw in still_stuck:
-                            bwid = bw.get("worker_id")
-                            bkey = str(bw.get("hostname", "")).strip().lower()
-                            sig_p = dispatched_sigs.get(bkey, "")
-                            if sig_p and os.path.isfile(sig_p):
-                                try:
-                                    os.remove(sig_p)
-                                except OSError:
-                                    pass
-                            if bwid is not None:
-                                try:
-                                    client.quitWorker(bwid)
-                                except Exception:
-                                    pass
-                        reboot_deadline = time.time() + 25.0
-                        expected_names = {
-                            str(w.get("hostname", "")).strip().lower() for w in workers if w.get("hostname")
-                        }
-                        while time.time() < reboot_deadline:
-                            time.sleep(min(poll_interval, 2.0))
+                    # Clean up ALL dispatched .abort files so self-recovered workers are never killed mid-update
+                    for sig_p in dispatched_sigs.values():
+                        if sig_p and os.path.isfile(sig_p):
                             try:
-                                fresh = list_online_workers(client)
+                                os.remove(sig_p)
+                            except OSError:
+                                pass
+
+                # Fallback quitWorker ONLY for nodes still busy after watchdog grace window;
+                # wait for both stuck workers AND temporarily offline rebooting workers.
+                post_wd_workers = _safe_list_workers([])
+                cur_workers = post_wd_workers or probe_workers
+                still_stuck = [w for w in cur_workers if str(w.get("state", "")).lower() not in ("ready", "")]
+                stuck_ids = {w.get("worker_id") for w in still_stuck if w.get("worker_id") is not None}
+                has_missing_initial = _has_missing_hosts(cur_workers)
+                if still_stuck and hasattr(client, "quitWorker"):
+                    for bw in still_stuck:
+                        bwid = bw.get("worker_id")
+                        if bwid is not None:
+                            try:
+                                client.quitWorker(bwid)
                             except Exception:
-                                continue
-                            ready_names = {
-                                str(w.get("hostname", "")).strip().lower()
-                                for w in fresh
-                                if str(w.get("state", "")).lower() in ("ready", "")
-                            }
-                            if fresh and expected_names and expected_names.issubset(ready_names):
-                                workers = fresh
-                                break
-                        else:
-                            refreshed = list_online_workers(client)
-                            if refreshed:
-                                workers = refreshed
+                                pass
+                if (still_stuck or has_missing_initial) and initial_count_by_host:
+                    reboot_deadline = time.time() + 25.0
+                    while time.time() < reboot_deadline:
+                        time.sleep(min(poll_interval, 2.0))
+                        try:
+                            fresh = list_online_workers(client)
+                        except Exception:
+                            continue
+                        ready_counts = _count_hosts(fresh, ready_only=True) if fresh else {}
+                        fresh_ids = {w.get("worker_id") for w in (fresh or []) if w.get("worker_id") is not None}
+                        if (
+                            fresh
+                            and all(ready_counts.get(h, 0) >= cnt for h, cnt in initial_count_by_host.items())
+                            and not (stuck_ids & fresh_ids)
+                        ):
+                            workers = fresh
+                            break
+                    else:
+                        refreshed = _safe_list_workers([])
+                        if refreshed:
+                            workers = refreshed
+                        elif post_wd_workers:
+                            workers = post_wd_workers
+                elif post_wd_workers:
+                    workers = post_wd_workers
+
+        # Record explicit failures for any initial online worker that dropped offline and did not reconnect
+        present_counts = _count_hosts(workers, ready_only=False)
+        present_ids_by_host: dict[str, set[Any]] = {}
+        for cur_w in workers:
+            chk = str(cur_w.get("hostname", "")).strip().lower()
+            cwid = cur_w.get("worker_id")
+            if chk and cwid is not None:
+                present_ids_by_host.setdefault(chk, set()).add(cwid)
+        for hkey_init, orig_list in initial_workers_by_host.items():
+            missing_n = len(orig_list) - present_counts.get(hkey_init, 0)
+            if missing_n > 0:
+                present_ids = present_ids_by_host.get(hkey_init, set())
+                missing_cands = [o for o in orig_list if o.get("worker_id") not in present_ids]
+                if len(missing_cands) < missing_n:
+                    rest = [o for o in orig_list if o not in missing_cands]
+                    missing_cands.extend(rest[: missing_n - len(missing_cands)])
+                for orig_w in missing_cands[:missing_n]:
+                    wid_init = orig_w.get("worker_id")
+                    worker_batches.append(
+                        {
+                            "success": False,
+                            "worker_id": wid_init,
+                            "orig_paused": orig_paused_by_wid.get(
+                                wid_init, orig_paused_by_host.get(hkey_init, bool(orig_w.get("paused", False)))
+                            ),
+                            "hostname": orig_w.get("hostname", ""),
+                            "hostaddr": orig_w.get("hostaddr"),
+                            "batch_id": None,
+                            "relaunched": False,
+                            "new_worker_id": None,
+                            "new_hostaddr": None,
+                            "log": "",
+                            "error": (
+                                f"Worker {orig_w.get('hostname', wid_init)} went offline during abort/reboot "
+                                "and did not reconnect before update dispatch."
+                            ),
+                        }
+                    )
 
         # 3. Record original pause state per worker_id so co-located workers preserve independent pause flags
         for w in workers:

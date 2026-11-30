@@ -44,12 +44,16 @@ from autometashape.cluster.hardware import (
     connect_network_client,
     extract_unc_root,
     find_metashape_path,
-    format_host_port,
     get_primary_lan_ip,
     is_healthy_online_worker,
     normalize_rpc_list_response,
+    resolve_cluster_server_address,
 )
-from autometashape.core.verification import inspect_geotiff_header, verify_project_deliverables
+from autometashape.core.verification import (
+    _extract_mtl_map_kd_filename,
+    inspect_geotiff_header,
+    verify_project_deliverables,
+)
 from autometashape.ipc.protocol import configure_utf8_stdio
 
 
@@ -114,20 +118,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def resolve_server_address(cli_server: str) -> str:
     """Dynamically determine server host and port without hardcoded IPs."""
-    if cli_server.strip():
-        host, port = _split_host_port(cli_server.strip(), 5840)
-        return format_host_port(host, port)
-
-    cfg = load_cluster_config(filename=DEFAULT_SERVER_CONFIG_FILENAME)
-    if cfg.get("host") and cfg.get("host") != "0.0.0.0":
-        host, port = _split_host_port(str(cfg["host"]), int(cfg.get("port", 5840) or 5840))
-        return format_host_port(host, port)
-
-    lan_ip = get_primary_lan_ip()
-    if lan_ip and lan_ip != "127.0.0.1":
-        return format_host_port(lan_ip, 5840)
-
-    return "127.0.0.1:5840"
+    cfg = None if cli_server and cli_server.strip() else load_cluster_config(filename=DEFAULT_SERVER_CONFIG_FILENAME)
+    return resolve_cluster_server_address(cli_server=cli_server, config=cfg, lan_ip_fn=get_primary_lan_ip)
 
 
 _LEGACY_DISPATCH_RE = re.compile(r"^_dispatch_(.+?)(?:_\d{10,13})?$", re.IGNORECASE)
@@ -167,6 +159,7 @@ def _resolve_batch_project_target(
             )
             if rel_dir and not is_abs_or_unc:
                 meta_candidates.append((sp, os.path.normpath(os.path.join(sp, rel_dir, f"{stem}.ticket.json"))))
+        fallback_pname = ""
         for base_sp, meta_p in meta_candidates:
             if os.path.isfile(meta_p):
                 try:
@@ -175,12 +168,20 @@ def _resolve_batch_project_target(
                     pname = str(meta.get("project_name") or "").strip()
                     rel_out = str(meta.get("rel_output_dir") or "").replace("\\", "/").strip("/")
                     if pname:
-                        rdir = os.path.normpath(os.path.join(base_sp, rel_out)) if (rel_out and base_sp) else ""
-                        return pname, rdir
+                        if not fallback_pname:
+                            fallback_pname = pname
+                        if base_sp:
+                            cand_rdir = (
+                                os.path.normpath(os.path.join(base_sp, rel_out))
+                                if rel_out
+                                else os.path.normpath(base_sp)
+                            )
+                            if os.path.isdir(cand_rdir):
+                                return pname, cand_rdir
                 except Exception:
                     pass
         # Never fall through to .cluster/tickets/ as a deliverables directory when sidecar is absent
-        return stem, ""
+        return fallback_pname or stem, ""
 
     raw_stem = os.path.splitext(os.path.basename(rel_clean))[0]
     m_leg = _LEGACY_DISPATCH_RE.match(raw_stem)
@@ -370,6 +371,7 @@ def _infer_expected_assets_from_batch(
             names = sorted(os.listdir(result_dir))
         except OSError:
             names = []
+        mtl_ref_tifs = _collect_mtl_referenced_textures(result_dir, names)
         for fname in names:
             if not os.path.isfile(os.path.join(result_dir, fname)):
                 continue
@@ -382,9 +384,17 @@ def _infer_expected_assets_from_batch(
                 _add("obj")
             elif low.endswith(".glb"):
                 _add("glb")
-            elif re.search(r"(?:^|[_-])(?:dem|dsm|elevation)(?:[_.-]|$)", low) and low.endswith((".tif", ".tiff")):
+            elif (
+                low not in mtl_ref_tifs
+                and re.search(r"(?:^|[_-])(?:dem|dsm|elevation)(?:[_.-]|$)", low)
+                and low.endswith((".tif", ".tiff"))
+            ):
                 _add("dem")
-            elif re.search(r"(?:^|[_-])(?:orthomosaic|ortho)(?:[_.-]|$)", low) and low.endswith((".tif", ".tiff")):
+            elif (
+                low not in mtl_ref_tifs
+                and re.search(r"(?:^|[_-])(?:orthomosaic|ortho)(?:[_.-]|$)", low)
+                and low.endswith((".tif", ".tiff"))
+            ):
                 _add("ortho")
             elif low.endswith((".laz", ".las", ".e57", ".xyz")) or (
                 low.endswith(".ply") and not low.endswith(("_mesh.ply", "_tie_points.ply"))
@@ -394,6 +404,28 @@ def _infer_expected_assets_from_batch(
                 _add("report")
 
     return expected
+
+
+def _collect_mtl_referenced_textures(result_dir: str, filenames: List[str]) -> set[str]:
+    """Collect NFC-lowercased basenames of texture maps declared via ``map_Kd`` inside ``.mtl`` files."""
+    referenced: set[str] = set()
+    for fname in filenames:
+        if not str(fname).lower().endswith(".mtl"):
+            continue
+        mtl_path = os.path.join(result_dir, fname)
+        if not os.path.isfile(mtl_path):
+            continue
+        try:
+            with open(mtl_path, "r", encoding="utf-8", errors="ignore") as mf:
+                for line in mf:
+                    tex_name = _extract_mtl_map_kd_filename(line)
+                    if tex_name:
+                        referenced.add(
+                            unicodedata.normalize("NFC", os.path.basename(tex_name.replace("\\", "/"))).lower()
+                        )
+        except OSError:
+            pass
+    return referenced
 
 
 def verify_deliverables(
@@ -441,10 +473,12 @@ def verify_deliverables(
         + glob.glob(os.path.join(escaped_dir, "*.jpeg"))
     )
     all_tifs = sorted(glob.glob(os.path.join(escaped_dir, "*.tif")) + glob.glob(os.path.join(escaped_dir, "*.tiff")))
+    mtl_ref_tifs = _collect_mtl_referenced_textures(result_dir, [os.path.basename(p) for p in mtl_files])
     ortho_files = sorted(
         p
         for p in all_tifs
         if _matches_project_file(p)
+        and unicodedata.normalize("NFC", os.path.basename(p)).lower() not in mtl_ref_tifs
         and re.search(
             r"(?:^|[_-])(?:orthomosaic|ortho)(?:[_.-]|$)",
             unicodedata.normalize("NFC", os.path.basename(p)).lower(),
@@ -455,6 +489,7 @@ def verify_deliverables(
         p
         for p in all_tifs
         if _matches_project_file(p)
+        and unicodedata.normalize("NFC", os.path.basename(p)).lower() not in mtl_ref_tifs
         and re.search(
             r"(?:^|[_-])(?:dem|dsm|elevation)(?:[_.-]|$)",
             unicodedata.normalize("NFC", os.path.basename(p)).lower(),

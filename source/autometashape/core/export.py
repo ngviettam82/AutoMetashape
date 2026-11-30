@@ -18,7 +18,10 @@ except ImportError:
 
 from autometashape.cluster.dual_share import extract_path_leaf_name
 from autometashape.core.crs_utils import (
+    classify_crs,
     crs_vertical_unit_to_meters,
+    get_camera_crs,
+    get_marker_crs,
     is_compound_or_geoid_crs,
     is_linear_crs,
     is_local_or_engineering_crs,
@@ -192,63 +195,107 @@ def _build_metric_ortho_projection(chunk):
     if target_crs and not is_projected_crs(target_crs):
         import math
 
+        cam_crs = get_camera_crs(chunk)
+        marker_crs = get_marker_crs(chunk)
+        try:
+            wgs84 = Metashape.CoordinateSystem("EPSG::4326")
+        except Exception:
+            wgs84 = None
+        cam_kind = classify_crs(cam_crs) if cam_crs is not None else "geographic"
         lons: list[float] = []
         lats: list[float] = []
-        for c in getattr(chunk, "cameras", None) or []:
-            ref = getattr(c, "reference", None)
-            if (
-                ref is None
-                or not getattr(ref, "enabled", True)
-                or getattr(ref, "location", None) is None
-                or not getattr(c, "transform", None)
-                or not getattr(c, "enabled", True)
-            ):
-                continue
-            lon, lat = float(ref.location.x), float(ref.location.y)
-            if (
-                math.isfinite(lon)
-                and math.isfinite(lat)
-                and (abs(lon) > 1e-4 or abs(lat) > 1e-4)
-                and abs(lon) <= 180.0
-                and abs(lat) <= 90.0
-            ):
-                lons.append(lon)
-                lats.append(lat)
-        if not lons:
-            try:
-                wgs84 = Metashape.CoordinateSystem("EPSG::4326")
-            except Exception:
-                wgs84 = None
-            for marker in getattr(chunk, "markers", None) or []:
-                mref = getattr(marker, "reference", None)
-                mloc = getattr(mref, "location", None) if mref is not None else None
-                if mloc is None or not getattr(mref, "enabled", True):
+        if cam_kind != "local":
+            for c in getattr(chunk, "cameras", None) or []:
+                ref = getattr(c, "reference", None)
+                if (
+                    ref is None
+                    or not getattr(ref, "enabled", True)
+                    or getattr(ref, "location", None) is None
+                    or not getattr(c, "transform", None)
+                    or not getattr(c, "enabled", True)
+                ):
                     continue
-                pt = mloc
-                if wgs84 is not None and target_crs is not None:
+                pt = ref.location
+                if cam_kind in ("projected", "geocentric"):
+                    if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
+                        continue
                     try:
-                        pt = Metashape.CoordinateSystem.transform(mloc, target_crs, wgs84)
+                        pt = Metashape.CoordinateSystem.transform(ref.location, cam_crs, wgs84)
                     except Exception:
-                        pt = mloc
+                        continue
+                    if pt is None:
+                        continue
+                elif wgs84 is not None and cam_crs is not None and hasattr(Metashape, "CoordinateSystem"):
+                    try:
+                        cand = Metashape.CoordinateSystem.transform(ref.location, cam_crs, wgs84)
+                        if (
+                            cand is not None
+                            and isinstance(getattr(cand, "x", None), (int, float))
+                            and isinstance(getattr(cand, "y", None), (int, float))
+                        ):
+                            pt = cand
+                    except Exception:
+                        pt = ref.location
                 try:
                     lon, lat = float(pt.x), float(pt.y)
-                    if (
-                        math.isfinite(lon)
-                        and math.isfinite(lat)
-                        and abs(lon) <= 180.0
-                        and abs(lat) <= 90.0
-                        and (abs(lon) > 1e-4 or abs(lat) > 1e-4)
-                    ):
-                        lons.append(lon)
-                        lats.append(lat)
                 except Exception:
-                    pass
+                    continue
+                if (
+                    math.isfinite(lon)
+                    and math.isfinite(lat)
+                    and (abs(lon) > 1e-4 or abs(lat) > 1e-4)
+                    and abs(lon) <= 180.0
+                    and abs(lat) <= 90.0
+                ):
+                    lons.append(lon)
+                    lats.append(lat)
+        if not lons:
+            marker_kind = classify_crs(marker_crs) if marker_crs is not None else "geographic"
+            if marker_kind != "local":
+                for marker in getattr(chunk, "markers", None) or []:
+                    mref = getattr(marker, "reference", None)
+                    mloc = getattr(mref, "location", None) if mref is not None else None
+                    if mloc is None or not getattr(mref, "enabled", True):
+                        continue
+                    pt = mloc
+                    if marker_kind in ("projected", "geocentric"):
+                        if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
+                            continue
+                        try:
+                            pt = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
+                        except Exception:
+                            continue
+                        if pt is None:
+                            continue
+                    elif wgs84 is not None and marker_crs is not None and hasattr(Metashape, "CoordinateSystem"):
+                        try:
+                            cand = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
+                            if (
+                                cand is not None
+                                and isinstance(getattr(cand, "x", None), (int, float))
+                                and isinstance(getattr(cand, "y", None), (int, float))
+                            ):
+                                pt = cand
+                        except Exception:
+                            pt = mloc
+                    try:
+                        lon, lat = float(pt.x), float(pt.y)
+                        if (
+                            math.isfinite(lon)
+                            and math.isfinite(lat)
+                            and abs(lon) <= 180.0
+                            and abs(lat) <= 90.0
+                            and (abs(lon) > 1e-4 or abs(lat) > 1e-4)
+                        ):
+                            lons.append(lon)
+                            lats.append(lat)
+                    except Exception:
+                        pass
         if not lons:
             # Estimated camera center fallback when neither GPS priors nor markers exist
             mat = getattr(getattr(chunk, "transform", None), "matrix", None)
-            if mat is not None:
+            if mat is not None and wgs84 is not None:
                 try:
-                    wgs84 = Metashape.CoordinateSystem("EPSG::4326")
                     for c in getattr(chunk, "cameras", None) or []:
                         if getattr(c, "transform", None) and getattr(c, "enabled", True) and getattr(c, "center", None):
                             pt = wgs84.project(mat.mulp(c.center))
@@ -282,7 +329,12 @@ def _build_metric_ortho_projection(chunk):
 def _select_point_cloud_export_crs(chunk):
     """Select a projected metric CRS when exporting point clouds from a geographic CRS."""
     cur_crs = getattr(chunk, "crs", None)
-    if cur_crs is None or is_projected_crs(cur_crs) or _is_local_or_unreferenced_crs(cur_crs):
+    if (
+        cur_crs is None
+        or is_projected_crs(cur_crs)
+        or _is_local_or_unreferenced_crs(cur_crs)
+        or is_compound_or_geoid_crs(cur_crs)
+    ):
         return None
     proj = _build_metric_ortho_projection(chunk)
     target_crs = getattr(proj, "crs", None) if proj is not None else None
@@ -889,7 +941,7 @@ def _export_opened_document(
                 else (None, "tileset.json"),
             )
             tiled_fmt, tiled_ext = tiled_fmt_tuple
-            if tiled_fmt_key == "cesium":
+            if tiled_ext == "tileset.json":
                 tiled_dir = os.path.join(output_dir, f"{project_name}_tiled_model")
                 os.makedirs(tiled_dir, exist_ok=True)
                 tiled_out = os.path.join(tiled_dir, "tileset.json")

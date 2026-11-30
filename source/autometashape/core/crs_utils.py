@@ -66,6 +66,9 @@ _KNOWN_LINEAR_UNIT_FACTORS: dict[str, float] = {
 
 _STRIP_NESTED_CRS_KEYWORDS = (
     "BASEGEOGCRS",
+    "BASEGEODCRS",
+    "GEOGRAPHICCRS",
+    "GEODETICCRS",
     "GEOGCRS",
     "GEODCRS",
     "GEOGCS",
@@ -221,21 +224,34 @@ def classify_crs(crs: Any) -> str:
         return "local"
     raw_projcs = getattr(crs, "projcs", None)
     has_projcs = bool(raw_projcs) and not hasattr(raw_projcs, "assert_called")
-    if has_projcs or "PROJCS" in stripped_upper or "PROJCRS" in stripped_upper:
+    if has_projcs or "PROJCS" in stripped_upper or "PROJCRS" in stripped_upper or "PROJECTEDCRS" in stripped_upper:
         return "projected"
     is_wkt_geocentric = bool(re.search(r"\bGEOCCS\s*\[", stripped_upper)) or (
-        ("GEODCRS" in stripped_upper or "GEOGCRS" in stripped_upper)
+        (
+            "GEODCRS" in stripped_upper
+            or "GEODETICCRS" in stripped_upper
+            or "GEOGCRS" in stripped_upper
+            or "GEOGRAPHICCRS" in stripped_upper
+        )
         and bool(re.search(r'\bCS\s*\[\s*"?CARTESIAN"?\s*,\s*3\b', stripped_upper))
     )
     has_non_geocentric_wkt = (
         "GEOGCS" in stripped_upper
         or "GEOGCRS" in stripped_upper
+        or "GEOGRAPHICCRS" in stripped_upper
         or "PROJCS" in stripped_upper
         or "PROJCRS" in stripped_upper
+        or "PROJECTEDCRS" in stripped_upper
     )
     if is_wkt_geocentric or ("GEOCENTRIC" in name and not has_non_geocentric_wkt):
         return "geocentric"
-    if "GEOGCS" in stripped_upper or "GEOGCRS" in stripped_upper or "GEODCRS" in stripped_upper:
+    if (
+        "GEOGCS" in stripped_upper
+        or "GEOGCRS" in stripped_upper
+        or "GEOGRAPHICCRS" in stripped_upper
+        or "GEODCRS" in stripped_upper
+        or "GEODETICCRS" in stripped_upper
+    ):
         return "geographic"
     if "LOCAL" in name or "ENGINEERING" in name:
         return "local"
@@ -337,6 +353,35 @@ def is_local_or_engineering_crs(crs: Any) -> bool:
 def is_georeferenced_crs(crs: Any) -> bool:
     """Return True if ``crs`` is geographic, projected, or geocentric."""
     return crs is not None and classify_crs(crs) in ("projected", "geographic", "geocentric")
+
+
+def _is_valid_override_crs(crs_obj: Any) -> bool:
+    """Return True when a chunk CRS override is genuinely populated (ignoring bare MagicMock attributes)."""
+    if crs_obj is None:
+        return False
+    if hasattr(crs_obj, "assert_called"):
+        return isinstance(getattr(crs_obj, "wkt", None), str)
+    return True
+
+
+def get_camera_crs(chunk: Any) -> Any:
+    """Return CRS governing ``camera.reference.location`` (``chunk.camera_crs`` or ``chunk.crs``)."""
+    if chunk is None:
+        return None
+    cam_crs = getattr(chunk, "camera_crs", None)
+    if _is_valid_override_crs(cam_crs):
+        return cam_crs
+    return getattr(chunk, "crs", None)
+
+
+def get_marker_crs(chunk: Any) -> Any:
+    """Return CRS governing ``marker.reference.location`` (``chunk.marker_crs`` or ``chunk.crs``)."""
+    if chunk is None:
+        return None
+    marker_crs = getattr(chunk, "marker_crs", None)
+    if _is_valid_override_crs(marker_crs):
+        return marker_crs
+    return getattr(chunk, "crs", None)
 
 
 def compute_metric_epsg(lon: float, lat: float) -> int:

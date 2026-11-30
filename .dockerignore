@@ -1,7 +1,10 @@
 # Build context exclusions for AutoMetashape Docker images
 .git
 .gitignore
-.agents
+.agents/*
+!.agents/skills.json
+!.agents/skills
+!.agents/skills/**
 .venv
 .pytest_cache
 .ruff_cache

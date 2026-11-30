@@ -796,7 +796,8 @@ def verify_project_deliverables(
                 for mline in mf:
                     tex_file = _extract_mtl_map_kd_filename(mline)
                     if tex_file:
-                        mtl_referenced_tifs.add(os.path.basename(tex_file.replace("\\", "/")).lower())
+                        norm_tex = unicodedata.normalize("NFC", os.path.basename(tex_file.replace("\\", "/"))).lower()
+                        mtl_referenced_tifs.add(norm_tex)
         except Exception:
             pass
 
@@ -837,7 +838,11 @@ def verify_project_deliverables(
         errors.append("Expected binary GLB model not found in deliverables directory.")
 
     # 3. Elevation & Orthomosaic (GeoTIFF — classify explicit _dem/_dsm suffixes before generic ortho tokens)
-    tif_files = [f for f in all_files if f.lower().endswith((".tif", ".tiff")) and f.lower() not in mtl_referenced_tifs]
+    tif_files = [
+        f
+        for f in all_files
+        if f.lower().endswith((".tif", ".tiff")) and unicodedata.normalize("NFC", f).lower() not in mtl_referenced_tifs
+    ]
     dem_files = [f for f in tif_files if f.lower().endswith(("_dem.tif", "_dem.tiff", "_dsm.tif", "_dsm.tiff"))]
     dem_set = {f.lower() for f in dem_files}
     ortho_files = [

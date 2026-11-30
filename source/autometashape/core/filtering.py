@@ -12,7 +12,7 @@ import time
 from collections import defaultdict, deque
 from typing import Any
 
-from autometashape.core.crs_utils import is_linear_crs, is_local_or_engineering_crs
+from autometashape.core.crs_utils import get_camera_crs, is_linear_crs, is_local_or_engineering_crs
 from autometashape.core.sim3_math import jacobi_eig_sym3
 
 try:
@@ -438,7 +438,7 @@ def auto_crop_camera_gps_square(chunk, padding: float = 0.05) -> bool:
 
     raw_scale = getattr(getattr(chunk, "transform", None), "scale", None)
     scale = float(raw_scale) if (isinstance(raw_scale, (int, float)) and raw_scale > 0.0) else 1.0
-    skip_null_island = not is_linear_crs(getattr(chunk, "crs", None))
+    skip_null_island = not is_linear_crs(get_camera_crs(chunk))
 
     valid_cams = []
     for c in aligned_cams:

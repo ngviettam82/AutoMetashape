@@ -47,10 +47,12 @@ from autometashape.core.alignment_hygiene import (
     sanitize_camera_gps,
 )
 from autometashape.core.crs_utils import (
+    _is_valid_override_crs,
     classify_crs,
     compute_metric_epsg,
     crs_linear_unit_to_meters,
     crs_vertical_unit_to_meters,
+    get_camera_crs,
     is_local_or_engineering_crs,
     transform_wgs84_location_to_crs,
 )
@@ -879,10 +881,13 @@ def _should_disable_island_rolling_shutter(chunk_obj: Any, global_rolling_shutte
     """Return True for close-range orbits (<25m AGL) where RS collapses scale; False for high-altitude surveys."""
     if not global_rolling_shutter:
         return True
+    cam_crs = get_camera_crs(chunk_obj)
+    cam_vert_m = crs_vertical_unit_to_meters(cam_crs)
+    cam_is_geocentric = cam_crs is not None and classify_crs(cam_crs) == "geocentric"
     agl_vals: list[float] = []
     msl_vals: list[float] = []
     for c in getattr(chunk_obj, "cameras", None) or []:
-        res = _camera_altitude_with_frame(c)
+        res = _camera_altitude_with_frame(c, vert_unit_m=cam_vert_m, is_geocentric=cam_is_geocentric)
         if res is None:
             continue
         alt, frame = res
@@ -895,10 +900,11 @@ def _should_disable_island_rolling_shutter(chunk_obj: Any, global_rolling_shutte
     if msl_vals:
         # Never compare raw MSL elevation to 25m; estimate height above tie-point ground if available
         pts_obj = getattr(getattr(chunk_obj, "tie_points", None), "points", None)
-        crs = getattr(chunk_obj, "crs", None)
+        crs = cam_crs if (cam_crs is not None and hasattr(cam_crs, "project")) else getattr(chunk_obj, "crs", None)
         t_mat = getattr(getattr(chunk_obj, "transform", None), "matrix", None)
         if pts_obj and crs is not None and t_mat is not None and hasattr(crs, "project"):
             try:
+                tie_is_geocentric = classify_crs(crs) == "geocentric"
                 vert_scale = crs_vertical_unit_to_meters(crs)
                 n_pts = len(pts_obj) if hasattr(pts_obj, "__len__") else 0
                 if n_pts > 0 and hasattr(pts_obj, "__getitem__"):
@@ -916,13 +922,18 @@ def _should_disable_island_rolling_shutter(chunk_obj: Any, global_rolling_shutte
                         continue
                     p_local = Metashape.Vector([coord.x / w, coord.y / w, coord.z / w])
                     p_crs = crs.project(t_mat.mulp(p_local))
-                    pz = float(p_crs.z)
-                    if math.isfinite(pz):
-                        tie_zs.append(pz)
+                    if tie_is_geocentric:
+                        px, py, pz = float(p_crs.x), float(p_crs.y), float(p_crs.z)
+                        if math.isfinite(px) and math.isfinite(py) and math.isfinite(pz):
+                            tie_zs.append(math.sqrt(px * px + py * py + pz * pz) - 6371000.0)
+                    else:
+                        pz = float(p_crs.z) * vert_scale
+                        if math.isfinite(pz):
+                            tie_zs.append(pz)
                     if len(tie_zs) >= 500:
                         break
                 if len(tie_zs) >= 20:
-                    rel_h = (_median(msl_vals) - _median(tie_zs)) * vert_scale
+                    rel_h = _median(msl_vals) - _median(tie_zs)
                     return rel_h < 25.0
             except Exception:
                 pass
@@ -1252,6 +1263,7 @@ def bridge_disconnected_islands(
     temp_chunks: list[Any] = []
     distant_chunks: list[Any] = []
     accepted_chunks: list[Any] = []
+    filtered_chunk_ids: set[int] = set()
     bridged_cam_paths: set[str] = set()
     island_reports: list[dict[str, Any]] = []
 
@@ -1289,6 +1301,7 @@ def bridge_disconnected_islands(
                 from autometashape.core.filtering import filter_tie_points
 
                 filter_tie_points(ch_main, adaptive_fitting=bool(adaptive_fitting))
+                filtered_chunk_ids.add(id(ch_main))
                 if hasattr(ch_main, "resetRegion"):
                     ch_main.resetRegion()
             except Exception as exc:
@@ -1322,6 +1335,7 @@ def bridge_disconnected_islands(
                     from autometashape.core.filtering import filter_tie_points
 
                     filter_tie_points(ch_dist, adaptive_fitting=bool(adaptive_fitting))
+                    filtered_chunk_ids.add(id(ch_dist))
                 except Exception:
                     pass
             for _fn in ("updateTransform", "resetRegion"):
@@ -1372,6 +1386,7 @@ def bridge_disconnected_islands(
                     from autometashape.core.filtering import filter_tie_points
 
                     filter_tie_points(ch_isl, adaptive_fitting=bool(adaptive_fitting))
+                    filtered_chunk_ids.add(id(ch_isl))
                 except Exception:
                     pass
             isl_min_cams = min(eff_min_cams, len(comp_ids))
@@ -1386,10 +1401,18 @@ def bridge_disconnected_islands(
                     {"id": f"aligned_island_{idx}", "passed": False, "reasons": ["no_coherent_subisland"]}
                 )
             else:
+                if id(ch_isl) in filtered_chunk_ids:
+                    for _cid, sub_ch in isolated_isl:
+                        filtered_chunk_ids.add(id(sub_ch))
                 candidate_chunks.extend(isolated_isl)
 
         orig_crs_ref = getattr(orig_chunk, "crs", None)
-        orig_crs_kind = classify_crs(orig_crs_ref) if orig_crs_ref is not None else "local"
+        orig_cam_crs_ref = get_camera_crs(orig_chunk)
+        orig_explicit_cam_crs = getattr(orig_chunk, "camera_crs", None)
+        has_explicit_cam_crs = _is_valid_override_crs(orig_explicit_cam_crs)
+        orig_explicit_marker_crs = getattr(orig_chunk, "marker_crs", None)
+        has_explicit_marker_crs = _is_valid_override_crs(orig_explicit_marker_crs)
+        orig_cam_crs_kind = classify_crs(orig_cam_crs_ref) if orig_cam_crs_ref is not None else "local"
 
         for idx, paths in enumerate(rescue_photo_groups, 1):
             ch_res = doc.addChunk()
@@ -1399,6 +1422,16 @@ def bridge_disconnected_islands(
             if orig_crs_ref is not None:
                 try:
                     ch_res.crs = orig_crs_ref
+                except Exception:
+                    pass
+            if has_explicit_cam_crs:
+                try:
+                    ch_res.camera_crs = orig_explicit_cam_crs
+                except Exception:
+                    pass
+            if has_explicit_marker_crs:
+                try:
+                    ch_res.marker_crs = orig_explicit_marker_crs
                 except Exception:
                     pass
             # Sync projected/normalized GPS priors & applied TakeoffZ0 map to prevent double shifts
@@ -1417,14 +1450,14 @@ def bridge_disconnected_islands(
                     c_ref.enabled = orig_ref_en
                     if orig_acc_xyz is not None:
                         _set_cam_ref_vec(c_ref, "accuracy", orig_acc_xyz)
-                elif orig_crs_kind == "projected":
+                elif orig_cam_crs_kind == "projected":
                     loc = getattr(c_ref, "location", None)
                     if loc is not None:
                         try:
                             lx, ly, lz = float(loc.x), float(loc.y), float(loc.z)
                             if abs(lx) <= 180.0 and abs(ly) <= 90.0:
                                 conv = transform_wgs84_location_to_crs(
-                                    (lx, ly, lz), orig_crs_ref, metashape_mod=Metashape
+                                    (lx, ly, lz), orig_cam_crs_ref, metashape_mod=Metashape
                                 )
                                 if conv is not None:
                                     _set_cam_ref_vec(c_ref, "location", conv)
@@ -1469,6 +1502,7 @@ def bridge_disconnected_islands(
                         from autometashape.core.filtering import filter_tie_points
 
                         filter_tie_points(ch_res, adaptive_fitting=bool(adaptive_fitting))
+                        filtered_chunk_ids.add(id(ch_res))
                     except Exception:
                         pass
                 isolated_res = _isolate_coherent_sub_islands(
@@ -1482,6 +1516,9 @@ def bridge_disconnected_islands(
                         {"id": f"rescue_{idx}", "passed": False, "reasons": ["no_coherent_subisland"]}
                     )
                     continue
+                if id(ch_res) in filtered_chunk_ids:
+                    for _cid, sub_ch in isolated_res:
+                        filtered_chunk_ids.add(id(sub_ch))
                 candidate_chunks.extend(isolated_res)
             except Exception as exc:
                 print(f"  [ICP Bridge] Rescue group #{idx} alignment failed ({exc}) — skipping.", flush=True)
@@ -1492,7 +1529,7 @@ def bridge_disconnected_islands(
         was_promoted = False
         old_main: Any = None
         if candidate_chunks:
-            main_crs_ref = getattr(ch_main, "crs", None)
+            main_crs_ref = get_camera_crs(ch_main)
             metric_crs = _is_metric_crs(main_crs_ref)
             unit_scale = crs_linear_unit_to_meters(main_crs_ref) if metric_crs else 1.0
             main_al = [c for c in ch_main.cameras if getattr(c, "transform", None) and getattr(c, "enabled", True)]
@@ -1539,19 +1576,26 @@ def bridge_disconnected_islands(
                     was_promoted = True
                     # Harden newly promoted backbone via gradual selection & re-optimize if needed
                     if (
-                        not run_gradual_selection
+                        run_gradual_selection
+                        and id(ch_main) not in filtered_chunk_ids
                         and getattr(ch_main, "tie_points", None) is not None
                         and getattr(ch_main.tie_points, "points", None)
                     ):
                         try:
-                            from autometashape.core.filtering import execute_usgs_gradual_selection
+                            from autometashape.core.filtering import filter_tie_points
 
-                            execute_usgs_gradual_selection(ch_main)
+                            filter_tie_points(ch_main, adaptive_fitting=bool(adaptive_fitting))
+                            filtered_chunk_ids.add(id(ch_main))
                             optimize_cameras_no_k4(ch_main, tiepoint_covariance=True)
                             if hasattr(ch_main, "resetRegion"):
                                 ch_main.resetRegion()
                         except Exception as exc:
                             print(f"  [ICP Bridge] Promoted backbone gradual selection note: {exc}", flush=True)
+                    if has_explicit_marker_crs:
+                        try:
+                            ch_main.marker_crs = orig_explicit_marker_crs
+                        except Exception:
+                            pass
                     orig_markers = list(getattr(orig_chunk, "markers", None) or [])
                     existing_mk_labels = {
                         str(getattr(m, "label", "") or "") for m in (getattr(ch_main, "markers", None) or [])
@@ -1664,7 +1708,7 @@ def bridge_disconnected_islands(
         main_spacing = _stage0_spacings.get(getattr(ch_main, "key", id(ch_main)), 0.04)
 
         def _chunk_overlap_with(ch_a: Any, ch_b: Any) -> float | None:
-            b_crs = getattr(ch_a, "crs", None) or getattr(ch_b, "crs", None)
+            b_crs = get_camera_crs(ch_a) or get_camera_crs(ch_b)
             m_crs = _is_metric_crs(b_crs)
             u_m = crs_linear_unit_to_meters(b_crs) if m_crs else 1.0
             cams_a = [c for c in getattr(ch_a, "cameras", None) or [] if c.transform and c.enabled]
@@ -1710,6 +1754,7 @@ def bridge_disconnected_islands(
         while pending:
             next_pending: list[tuple[str, Any]] = []
             accepted_in_pass = 0
+            attempted_in_pass = 0
             for isl_id, ch_isl in pending:
                 tgt_ch = _pick_target_for(isl_id, ch_isl)
                 if tgt_ch is None:
@@ -1717,6 +1762,7 @@ def bridge_disconnected_islands(
                         next_pending.append((isl_id, ch_isl))
                     continue
                 attempted_targets[isl_id].add(getattr(tgt_ch, "key", id(tgt_ch)))
+                attempted_in_pass += 1
                 al_cams = [c for c in ch_isl.cameras if c.transform and c.enabled]
                 print(
                     f"  [ICP Bridge] Registering {isl_id} ({len(al_cams)} aligned cameras)...",
@@ -1873,7 +1919,7 @@ def bridge_disconnected_islands(
 
             if not next_pending:
                 break
-            if accepted_in_pass == 0:
+            if accepted_in_pass == 0 and attempted_in_pass == 0:
                 for rem_id, _rem_ch in next_pending:
                     if not any(rep.get("id") == rem_id for rep in island_reports):
                         island_reports.append(

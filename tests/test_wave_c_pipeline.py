@@ -718,12 +718,16 @@ class TestWaveCPipelineHardening(unittest.TestCase):
                 self.assertTrue(os.path.isfile(lock_file))
 
             fake_fcntl_free = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=MagicMock())
+            mock_close = MagicMock()
             with (
                 patch.object(sys, "platform", "linux"),
                 patch.dict(sys.modules, {"fcntl": fake_fcntl_free}),
+                patch.object(pipeline_mod.os, "open", return_value=42),
+                patch.object(pipeline_mod.os, "close", mock_close),
                 redirect_stdout(io.StringIO()),
             ):
                 self.assertTrue(pipeline_mod._safe_remove_stale_psx_lock(psx_path))
+                mock_close.assert_called_once_with(42)
                 self.assertFalse(os.path.isfile(lock_file))
 
         # Untextured mesh export must pass save_texture=False and embed_texture=False

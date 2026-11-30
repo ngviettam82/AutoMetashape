@@ -27,6 +27,7 @@ from autometashape.core.crs_utils import (
     crs_linear_unit_to_meters,
     crs_vertical_unit_to_meters,
     delta_to_local_enu_m,
+    get_camera_crs,
     is_linear_crs,
     project_pts_to_local_enu_m,
 )
@@ -230,7 +231,7 @@ def sanitize_camera_gps(chunk: Any, max_jump_m: float = 5000.0) -> dict[str, int
     CRS cleanly without amputating long (>10 km) linear corridors.
     """
     cameras = getattr(chunk, "cameras", None) or []
-    crs = getattr(chunk, "crs", None)
+    crs = get_camera_crs(chunk)
     crs_kind = classify_crs(crs)
     is_geocentric = crs_kind == "geocentric"
     metric_crs = _is_metric_crs(crs)
@@ -693,7 +694,7 @@ def _evaluate_island_rigidity(
         if vec is not None:
             vec_by_k[k] = vec
 
-    crs = getattr(chunk, "crs", None)
+    crs = get_camera_crs(chunk)
     if vec_by_k:
         dxs = [v[0] for v in vec_by_k.values()]
         dys = [v[1] for v in vec_by_k.values()]
@@ -915,7 +916,7 @@ def normalize_flight_takeoff_z0(
     if not cameras:
         return {"skipped": True, "reason": "no_cameras", "shifts": {}}
 
-    crs = getattr(chunk, "crs", None)
+    crs = get_camera_crs(chunk)
     crs_kind = classify_crs(crs)
     if crs is not None and crs_kind in ("local", "geocentric"):
         return {"skipped": True, "reason": f"{crs_kind}_crs", "shifts": {}}
@@ -1153,7 +1154,7 @@ def _compute_camera_gps_residual_vec(chunk: Any, camera: Any) -> tuple[float, fl
     ref = getattr(camera, "reference", None)
     if ref is None or not getattr(ref, "enabled", True) or getattr(ref, "location", None) is None:
         return None
-    crs = getattr(chunk, "crs", None)
+    crs = get_camera_crs(chunk)
     transform = getattr(chunk, "transform", None)
     matrix = getattr(transform, "matrix", None) if transform is not None else None
     if crs is None or matrix is None or getattr(camera, "center", None) is None:
@@ -1342,7 +1343,7 @@ def _side_has_regime_discontinuity(
                 return f"sensor_mismatch({dom_a}!={dom_b},w={bridge_weight})"
 
     # 3. Altitude regime jump (compare strictly within matching AGL or MSL frame)
-    crs = getattr(chunk, "crs", None)
+    crs = get_camera_crs(chunk)
     is_geocentric = crs is not None and classify_crs(crs) == "geocentric"
     vert_unit_m = crs_vertical_unit_to_meters(crs)
     za_pairs = [
@@ -1673,7 +1674,7 @@ def _recover_sim3_residuals_ransac(
     by_key: dict[int, Any],
 ) -> dict[int, tuple[float, float, float, float]] | None:
     """Recover true ENU residuals when runaway cameras poison Metashape's L2 chunk.transform."""
-    crs = getattr(chunk, "crs", None)
+    crs = get_camera_crs(chunk)
     if crs is None or classify_crs(crs) in ("local",):
         return None
     is_geocentric = classify_crs(crs) == "geocentric"
@@ -1888,7 +1889,7 @@ def classify_and_quarantine_islands(
             "spike_keys": [],
         }
 
-    crs = getattr(chunk, "crs", None)
+    crs = get_camera_crs(chunk)
     metric_crs = _is_metric_crs(crs)
     unit_scale = crs_linear_unit_to_meters(crs) if metric_crs else 1.0
 
@@ -2271,7 +2272,7 @@ def find_unaligned_overlapping_groups(
     by_key = {c.key: c for c in cameras}
     excl = excluded_keys or set()
 
-    crs = getattr(chunk, "crs", None)
+    crs = get_camera_crs(chunk)
     is_geocentric = crs is not None and classify_crs(crs) == "geocentric"
     metric_crs = _is_metric_crs(crs)
     unit_scale = crs_linear_unit_to_meters(crs) if metric_crs else 1.0

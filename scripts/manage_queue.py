@@ -36,10 +36,10 @@ from autometashape.cluster.config import (
 from autometashape.cluster.hardware import (
     connect_network_client,
     find_metashape_path,
-    format_host_port,
     get_primary_lan_ip,
     is_healthy_online_worker,
     normalize_rpc_list_response,
+    resolve_cluster_server_address,
 )
 from autometashape.cluster.orchestrator import resolve_batch_canonical_path
 from autometashape.ipc.protocol import configure_utf8_stdio
@@ -130,20 +130,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def resolve_server_address(cli_server: str) -> str:
     """Dynamically determine server host and port without hardcoded IPs."""
-    if cli_server and cli_server.strip():
-        host, port = _split_host_port(cli_server.strip(), 5840)
-        return format_host_port(host, port)
-
-    cfg = load_cluster_config(filename=DEFAULT_SERVER_CONFIG_FILENAME)
-    if cfg.get("host") and cfg.get("host") != "0.0.0.0":
-        host, port = _split_host_port(str(cfg["host"]), int(cfg.get("port", 5840) or 5840))
-        return format_host_port(host, port)
-
-    lan_ip = get_primary_lan_ip()
-    if lan_ip and lan_ip != "127.0.0.1":
-        return format_host_port(lan_ip, 5840)
-
-    return "127.0.0.1:5840"
+    cfg = None if cli_server and cli_server.strip() else load_cluster_config(filename=DEFAULT_SERVER_CONFIG_FILENAME)
+    return resolve_cluster_server_address(cli_server=cli_server, config=cfg, lan_ip_fn=get_primary_lan_ip)
 
 
 def connect_client(server_str: str) -> Any:

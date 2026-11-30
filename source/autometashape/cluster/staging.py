@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import json
 import os
 import re
 import shutil
@@ -21,6 +22,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+from typing import Any
 
 _WIN32_DRIVE_REMOVABLE = 2
 _WIN32_DRIVE_FIXED = 3
@@ -532,16 +534,106 @@ def _is_disk_full_error(exc: BaseException) -> bool:
     return False
 
 
+def _norm_resolved_path(path: str) -> str:
+    p = path.replace("/", "\\") if os.name == "nt" else path
+    low = p.lower()
+    if low.startswith("\\\\?\\unc\\"):
+        p = "\\\\" + p[8:]
+    elif low.startswith("\\\\?\\"):
+        p = p[4:]
+    normed = os.path.normcase(os.path.normpath(p))
+    drv, tail = os.path.splitdrive(normed)
+    if drv and not tail:
+        normed = drv + os.sep
+    return normed
+
+
+def _is_contained_dir(root_real: str, cand_real: str) -> bool:
+    try:
+        r_norm = _norm_resolved_path(root_real)
+        c_norm = _norm_resolved_path(cand_real)
+        return os.path.commonpath([r_norm, c_norm]) == r_norm
+    except ValueError:
+        return False
+
+
+def _safe_norm_realpath(path: str) -> str:
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        resolved = os.path.abspath(path)
+    return _norm_resolved_path(resolved)
+
+
+def _is_safe_real_subdir(
+    cur_root_real: str,
+    root_real: str,
+    child_name: str,
+    child_path: str,
+    seen_real: set[str],
+) -> bool:
+    if os.path.islink(child_path):
+        return False
+    cur_norm = _norm_resolved_path(cur_root_real)
+    root_norm = _norm_resolved_path(root_real)
+    try:
+        child_real = _norm_resolved_path(os.path.realpath(child_path))
+    except OSError:
+        return False
+    expected_real = _norm_resolved_path(os.path.join(cur_norm, child_name))
+    if child_real != expected_real or not _is_contained_dir(root_norm, child_real) or child_real in seen_real:
+        return False
+    seen_real.add(child_real)
+    return True
+
+
+def _make_safe_copytree_ignore(root_dir: str, base_ignore=None):
+    """Wrap a shutil.copytree ignore callable to block symlink and NTFS junction traversal."""
+    root_real = _safe_norm_realpath(root_dir)
+    seen_real: set[str] = {root_real}
+
+    def _ignore(cur_dir: str, names: list[str]) -> set[str]:
+        ignored = set(base_ignore(cur_dir, names)) if base_ignore is not None else set()
+        try:
+            cur_real = _norm_resolved_path(os.path.realpath(cur_dir))
+        except OSError:
+            return set(names)
+        for name in sorted(names):
+            if name in ignored:
+                continue
+            child = os.path.join(cur_dir, name)
+            if os.path.islink(child):
+                ignored.add(name)
+                continue
+            if os.path.isdir(child) and not _is_safe_real_subdir(cur_real, root_real, name, child, seen_real):
+                ignored.add(name)
+        return ignored
+
+    return _ignore
+
+
 def _calc_staged_payload_bytes(local_stage_dir: str) -> int:
     """Calculate total size of non-transient payload files inside ``local_stage_dir``."""
     total = 0
-    for root, _, files in os.walk(local_stage_dir):
+    root_real = _safe_norm_realpath(local_stage_dir)
+    seen_real: set[str] = {root_real}
+    for root, dirs, files in os.walk(local_stage_dir):
+        cur_root_real = _safe_norm_realpath(root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            d_path = os.path.join(root, d)
+            if _is_safe_real_subdir(cur_root_real, root_real, d, d_path, seen_real):
+                kept_dirs.append(d)
+        dirs[:] = kept_dirs
         for fname in files:
             low = fname.lower()
             if low == "lock" or low == "model.tmp" or low.endswith(".tmp"):
                 continue
+            fpath = os.path.join(root, fname)
+            if os.path.islink(fpath):
+                continue
             try:
-                total += os.path.getsize(os.path.join(root, fname))
+                total += os.path.getsize(fpath)
             except OSError:
                 pass
     return total
@@ -633,12 +725,123 @@ def _replace_file_cross_volume_safe(s_file: str, d_file: str, target_root: str) 
         raise
 
 
+def _unlink_link_or_junction(path: str) -> None:
+    """Remove a symlink or NTFS junction without traversing into its target."""
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    try:
+        os.unlink(path)
+    except OSError:
+        os.rmdir(path)
+
+
+def _rmtree_safe_local(dir_path: str, root_real: str, expected_real: str | None = None) -> None:
+    """Recursively remove a real local directory while unlinking any junctions/symlinks without traversal."""
+    if os.path.islink(dir_path):
+        _unlink_link_or_junction(dir_path)
+        return
+    try:
+        cur_real = _safe_norm_realpath(dir_path)
+    except OSError:
+        cur_real = ""
+    if not cur_real or not _is_contained_dir(root_real, cur_real):
+        _unlink_link_or_junction(dir_path)
+        return
+    if expected_real is not None and cur_real != _norm_resolved_path(expected_real):
+        _unlink_link_or_junction(dir_path)
+        return
+
+    seen: set[str] = {cur_real}
+    visited_dirs: list[str] = []
+    for walk_root, dirs, files in os.walk(dir_path, topdown=True):
+        walk_real = _safe_norm_realpath(walk_root)
+        kept: list[str] = []
+        for d in sorted(dirs):
+            d_path = os.path.join(walk_root, d)
+            if _is_safe_real_subdir(walk_real, root_real, d, d_path, seen):
+                kept.append(d)
+                visited_dirs.append(d_path)
+            else:
+                try:
+                    _unlink_link_or_junction(d_path)
+                except OSError:
+                    pass
+        dirs[:] = kept
+        for fname in files:
+            fp = os.path.join(walk_root, fname)
+            try:
+                os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            try:
+                os.unlink(fp)
+            except OSError:
+                pass
+    for d_path in reversed(visited_dirs):
+        try:
+            os.chmod(d_path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        os.rmdir(d_path)
+    try:
+        os.chmod(dir_path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    os.rmdir(dir_path)
+
+
+def _ensure_safe_dest_dir(dst_root: str, dst_root_real: str, rel_dir: str) -> str:
+    """Ensure ``dst_root/rel_dir`` exists as real local directories, clearing symlinks/junctions/files."""
+    if not rel_dir or rel_dir in (".", ""):
+        return dst_root
+    cur = dst_root
+    cur_real = dst_root_real
+    parts = [p for p in rel_dir.replace("\\", "/").split("/") if p and p != "."]
+    for part in parts:
+        cur = os.path.join(cur, part)
+        expected_real = _norm_resolved_path(os.path.join(cur_real, part))
+        if os.path.islink(cur):
+            _unlink_link_or_junction(cur)
+        elif os.path.isdir(cur):
+            cand_real = _safe_norm_realpath(cur)
+            if cand_real != expected_real or not _is_contained_dir(dst_root_real, cand_real):
+                _unlink_link_or_junction(cur)
+        elif os.path.lexists(cur):
+            try:
+                os.chmod(cur, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            os.remove(cur)
+        if not os.path.isdir(cur):
+            os.makedirs(cur, exist_ok=True)
+        cur_real = expected_real
+    return cur
+
+
 def _merge_tree_atomic(src_tree: str, dst_dir: str) -> None:
     """Atomically move/replace files bottom-up from ``src_tree`` into locked ``dst_dir`` and prune stale entries."""
     os.makedirs(dst_dir, exist_ok=True)
+    dst_root_real = _safe_norm_realpath(dst_dir)
     expected_rel_files: set[str] = set()
     expected_rel_dirs: set[str] = set()
-    for root, dirs, files in os.walk(src_tree, topdown=False):
+
+    src_root_real = _safe_norm_realpath(src_tree)
+    seen_src: set[str] = {src_root_real}
+    src_entries: list[tuple[str, list[str], list[str]]] = []
+    for root, dirs, files in os.walk(src_tree, topdown=True):
+        cur_src_real = _safe_norm_realpath(root)
+        kept_src: list[str] = []
+        for d in sorted(dirs):
+            d_path = os.path.join(root, d)
+            if _is_safe_real_subdir(cur_src_real, src_root_real, d, d_path, seen_src):
+                kept_src.append(d)
+        dirs[:] = kept_src
+        src_entries.append((root, list(kept_src), list(files)))
+
+    # 1. Top-down directory prep: clear junctions/symlinks/colliding files before creating real subdirs
+    for root, dirs, _files in src_entries:
         rel_root = os.path.relpath(root, src_tree)
         rel_norm = "" if rel_root in (".", "") else rel_root
         if rel_norm:
@@ -646,26 +849,42 @@ def _merge_tree_atomic(src_tree: str, dst_dir: str) -> None:
         for dname in dirs:
             d_rel = os.path.join(rel_norm, dname) if rel_norm else dname
             expected_rel_dirs.add(os.path.normcase(d_rel))
+        _ensure_safe_dest_dir(dst_dir, dst_root_real, rel_norm)
+
+    # 2. Bottom-up file replacement so leaf assets publish before root manifests (e.g. project.zip)
+    for root, _dirs, files in reversed(src_entries):
+        rel_root = os.path.relpath(root, src_tree)
+        rel_norm = "" if rel_root in (".", "") else rel_root
         target_root = dst_dir if not rel_norm else os.path.join(dst_dir, rel_norm)
-        if os.path.isfile(target_root):
-            try:
-                os.chmod(target_root, stat.S_IWRITE | stat.S_IREAD)
-            except OSError:
-                pass
-            os.remove(target_root)
-        os.makedirs(target_root, exist_ok=True)
+        target_root_real = _safe_norm_realpath(target_root)
         for fname in sorted(files):
             s_file = os.path.join(root, fname)
+            if os.path.islink(s_file):
+                continue
             d_file = os.path.join(target_root, fname)
-            if os.path.isdir(d_file):
-                shutil.rmtree(d_file, ignore_errors=True)
+            if os.path.islink(d_file):
+                _unlink_link_or_junction(d_file)
+            elif os.path.isdir(d_file):
+                expected_df_real = _norm_resolved_path(os.path.join(target_root_real, fname))
+                _rmtree_safe_local(d_file, dst_root_real, expected_real=expected_df_real)
             _replace_file_cross_volume_safe(s_file, d_file, target_root)
             f_rel = os.path.join(rel_norm, fname) if rel_norm else fname
             expected_rel_files.add(os.path.normcase(f_rel))
 
-    for root, dirs, files in os.walk(dst_dir, topdown=False):
+    seen_dst: set[str] = {dst_root_real}
+    dst_dirs_to_check: list[tuple[str, str]] = []
+    for root, dirs, files in os.walk(dst_dir, topdown=True):
+        cur_dst_real = _safe_norm_realpath(root)
         rel_root = os.path.relpath(root, dst_dir)
         rel_norm = "" if rel_root in (".", "") else rel_root
+        kept_dst: list[str] = []
+        for d in sorted(dirs):
+            d_path = os.path.join(root, d)
+            if _is_safe_real_subdir(cur_dst_real, dst_root_real, d, d_path, seen_dst):
+                kept_dst.append(d)
+                d_rel = os.path.normcase(os.path.join(rel_norm, d) if rel_norm else d)
+                dst_dirs_to_check.append((d_path, d_rel))
+        dirs[:] = kept_dst
         for fname in files:
             if fname.lower() == "lock":
                 continue
@@ -680,13 +899,17 @@ def _merge_tree_atomic(src_tree: str, dst_dir: str) -> None:
                     os.remove(stale_fp)
                 except OSError:
                     pass
-        for dname in dirs:
-            d_rel = os.path.normcase(os.path.join(rel_norm, dname) if rel_norm else dname)
-            if d_rel not in expected_rel_dirs:
-                try:
-                    os.rmdir(os.path.join(root, dname))
-                except OSError:
-                    pass
+
+    for d_path, d_rel in reversed(dst_dirs_to_check):
+        if d_rel not in expected_rel_dirs:
+            try:
+                os.chmod(d_path, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            try:
+                os.rmdir(d_path)
+            except OSError:
+                pass
 
 
 def _sync_directory_atomic(s_path: str, d_path: str, uniq_tag: str, ignore_fn) -> None:
@@ -696,7 +919,7 @@ def _sync_directory_atomic(s_path: str, d_path: str, uniq_tag: str, ignore_fn) -
     if os.path.exists(tmp_d):
         shutil.rmtree(tmp_d, ignore_errors=True)
     try:
-        shutil.copytree(s_path, tmp_d, dirs_exist_ok=True, ignore=ignore_fn)
+        shutil.copytree(s_path, tmp_d, dirs_exist_ok=True, ignore=_make_safe_copytree_ignore(s_path, ignore_fn))
     except Exception:
         shutil.rmtree(tmp_d, ignore_errors=True)
         raise
@@ -730,7 +953,9 @@ def _sync_directory_atomic(s_path: str, d_path: str, uniq_tag: str, ignore_fn) -
         else:
             shutil.rmtree(tmp_d, ignore_errors=True)
             try:
-                shutil.copytree(s_path, d_path, dirs_exist_ok=True, ignore=ignore_fn)
+                shutil.copytree(
+                    s_path, d_path, dirs_exist_ok=True, ignore=_make_safe_copytree_ignore(s_path, ignore_fn)
+                )
                 if os.path.isdir(old_d):
                     shutil.rmtree(old_d, ignore_errors=True)
             except Exception:
@@ -744,7 +969,80 @@ def _sync_directory_atomic(s_path: str, d_path: str, uniq_tag: str, ignore_fn) -
                 raise
 
 
-def sync_staged_project_to_network(local_stage_dir: str, target_network_dir: str) -> bool:
+def _as_float_or_none(val: Any) -> float | None:
+    try:
+        if val is None or isinstance(val, bool):
+            return None
+        num = float(val)
+        return num if num == num else None
+    except (TypeError, ValueError):
+        return None
+
+
+def snapshot_completed_status(target_dir: str, status_path: str | None = None) -> dict[str, Any] | None:
+    """Capture a read-only snapshot of an existing completed ``_autometashape_status.json`` sidecar."""
+    cand = status_path or os.path.join(target_dir, "_autometashape_status.json")
+    if not cand or not os.path.isfile(cand):
+        return None
+    try:
+        mtime = float(os.path.getmtime(cand))
+        with open(cand, "r", encoding="utf-8") as sf:
+            data = json.load(sf)
+        if not isinstance(data, dict):
+            return None
+        if str(data.get("status", "")).strip().lower() != "completed":
+            return None
+        return {
+            "mtime": mtime,
+            "timestamp": _as_float_or_none(data.get("timestamp")),
+            "run_id": str(data.get("run_id") or "").strip(),
+            "worker_node": str(data.get("worker_node") or "").strip(),
+        }
+    except Exception:
+        return None
+
+
+def is_superseded_by_newer_completion(
+    target_dir: str,
+    initial_completed: dict[str, Any] | None,
+    run_id: str | None = None,
+    status_path: str | None = None,
+) -> tuple[bool, str]:
+    """Return ``(True, reason)`` if ``target_dir`` was completed by a newer run after this run started."""
+    cur = snapshot_completed_status(target_dir, status_path=status_path)
+    if cur is None:
+        return False, ""
+    if run_id and cur["run_id"] and cur["run_id"] == run_id:
+        return False, ""
+    cur_worker = cur["worker_node"] or "unknown"
+    cur_run = cur["run_id"] or "legacy"
+    if initial_completed is None:
+        return (
+            True,
+            f"target completed by '{cur_worker}' (run_id={cur_run}) while this run was in progress",
+        )
+    init_run = str(initial_completed.get("run_id") or "").strip()
+    run_id_changed = bool(cur["run_id"]) and cur["run_id"] != init_run
+    init_ts = _as_float_or_none(initial_completed.get("timestamp"))
+    ts_advanced = cur["timestamp"] is not None and (init_ts is None or cur["timestamp"] > init_ts + 1e-3)
+    init_mtime = _as_float_or_none(initial_completed.get("mtime")) or 0.0
+    mtime_advanced = cur["mtime"] > init_mtime + 1e-3
+    if run_id_changed or ts_advanced or mtime_advanced:
+        return (
+            True,
+            f"target superseded by newer completed run on '{cur_worker}' (run_id={cur_run})",
+        )
+    return False, ""
+
+
+def sync_staged_project_to_network(
+    local_stage_dir: str,
+    target_network_dir: str,
+    *,
+    run_id: str | None = None,
+    initial_completed_snapshot: dict[str, Any] | None = None,
+    status_path: str | None = None,
+) -> bool:
     """Synchronizes finalized project and deliverables from local NVMe scratch to central network storage.
 
     Transfers all deliverables, models, textures, reports, and the consolidated ``.psx`` + ``.files``
@@ -757,6 +1055,21 @@ def sync_staged_project_to_network(local_stage_dir: str, target_network_dir: str
 
     if _is_same_physical_dir(local_stage_dir, target_network_dir):
         return True
+
+    if run_id is not None:
+        superseded, reason = is_superseded_by_newer_completion(
+            target_network_dir,
+            initial_completed_snapshot,
+            run_id=run_id,
+            status_path=status_path,
+        )
+        if superseded:
+            print(
+                f"[Staging Guard] Refusing to overwrite '{target_network_dir}': {reason}.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
 
     os.makedirs(target_network_dir, exist_ok=True)
     raw_host = (os.environ.get("COMPUTERNAME") or "").strip() or socket.gethostname() or "node"
@@ -780,7 +1093,16 @@ def sync_staged_project_to_network(local_stage_dir: str, target_network_dir: str
                     raise
 
         # Pre-clean any lingering local lock files before network transfer
-        for root, _, files in os.walk(local_stage_dir):
+        stage_clean_real = _safe_norm_realpath(local_stage_dir)
+        seen_clean: set[str] = {stage_clean_real}
+        for root, dirs, files in os.walk(local_stage_dir):
+            cur_clean_real = _safe_norm_realpath(root)
+            kept_clean: list[str] = []
+            for d in sorted(dirs):
+                d_path = os.path.join(root, d)
+                if _is_safe_real_subdir(cur_clean_real, stage_clean_real, d, d_path, seen_clean):
+                    kept_clean.append(d)
+            dirs[:] = kept_clean
             for fname in files:
                 if fname.lower() == "lock":
                     try:
@@ -794,12 +1116,17 @@ def sync_staged_project_to_network(local_stage_dir: str, target_network_dir: str
         other_items = [it for it in items if it not in psx_items]
 
         # 1. Copy deliverables & .files directories (atomic sibling copy-then-swap)
+        top_seen_sync: set[str] = {stage_clean_real}
         for item in other_items:
             s_path = os.path.join(local_stage_dir, item)
             d_path = os.path.join(target_network_dir, item)
 
             if os.path.isdir(s_path):
+                if not _is_safe_real_subdir(stage_clean_real, stage_clean_real, item, s_path, top_seen_sync):
+                    continue
                 _sync_directory_atomic(s_path, d_path, uniq_tag, ignore_transient)
+            elif os.path.islink(s_path):
+                continue
             else:
                 low_item = item.lower()
                 if not low_item.endswith(".tmp") and low_item != "lock":
@@ -829,6 +1156,8 @@ def sync_staged_project_to_network(local_stage_dir: str, target_network_dir: str
         for item in psx_items:
             s_path = os.path.join(local_stage_dir, item)
             d_path = os.path.join(target_network_dir, item)
+            if os.path.islink(s_path):
+                continue
             if os.path.isfile(s_path):
                 tmp_psx = f"{d_path}.sync_tmp_{uniq_tag}"
                 try:
