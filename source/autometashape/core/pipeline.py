@@ -393,6 +393,33 @@ def _select_metric_projection(chunk: Any, asset_label: str, preserve_vertical: b
     return proj, target_crs, _is_metric_raster_crs(target_crs)
 
 
+def _apply_model_georef_to_task(task: Any, georef: dict[str, Any]) -> None:
+    """Apply export `crs`/`shift` from `georef` to a `Metashape.Tasks.ExportModel` task."""
+    if georef.get("crs") is not None:
+        task.crs = georef["crs"]
+        if georef.get("shift") is not None:
+            task.shift = georef["shift"]
+
+
+def _select_model_export_georef(chunk: Any) -> dict[str, Any]:
+    """Return ``exportModel`` ``crs``/``shift`` kwargs so meshes are exported in projected world coordinates.
+
+    Geographic chunks use the same metric UTM CRS as the orthomosaic/DEM; projected and compound/geoid chunk
+    CRSs are kept as-is; local/unreferenced chunks return ``{}`` and keep Metashape's local coordinates.
+    """
+    try:
+        from autometashape.core.crs_utils import build_model_export_georef
+
+        _proj, target_crs, _is_metric = _select_metric_projection(chunk, "Model", preserve_vertical=True)
+        return build_model_export_georef(chunk, target_crs, metashape_mod=Metashape)
+    except Exception as exc_georef:
+        print(
+            f"  [Model Georef] Note: georeferenced model export unavailable ({exc_georef}); using local coordinates.",
+            flush=True,
+        )
+        return {}
+
+
 def _select_point_cloud_export_crs(chunk: Any, asset_label: str) -> Any:
     """Select a projected metric CRS when exporting point clouds from a geographic chunk CRS."""
     cur_crs = getattr(chunk, "crs", None)
@@ -4713,6 +4740,20 @@ def run_reconstruction(
     pc_export_crs = (
         _select_point_cloud_export_crs(chunk, "Point Cloud") if (export_point_cloud or export_tie_points) else None
     )
+    any_model_export = export_obj or export_glb or export_fbx or export_ply or export_dxf
+    model_georef = _select_model_export_georef(chunk) if any_model_export else {}
+    if model_georef.get("crs") is not None:
+        print(
+            f"  [Model Georef] Exporting meshes in {getattr(model_georef['crs'], 'name', 'projected CRS')} "
+            f"(shift={model_georef.get('shift')}).",
+            flush=True,
+        )
+        try:
+            from autometashape.core.crs_utils import write_model_georef_sidecar
+
+            write_model_georef_sidecar(output_dir, project_name, model_georef)
+        except Exception as exc_sidecar:
+            print(f"  [Model Georef] [WARNING] Could not write georef sidecar: {exc_sidecar}", flush=True)
     cur_om = getattr(chunk, "orthomosaic", None)
     active_om_crs = (
         getattr(cur_om, "crs", None)
@@ -4738,6 +4779,7 @@ def run_reconstruction(
 
             if export_obj and chunk.model:
                 t_obj = Metashape.Tasks.ExportModel()
+                _apply_model_georef_to_task(t_obj, model_georef)
                 t_obj.format = Metashape.ModelFormat.ModelFormatOBJ
                 t_obj.texture_format = tex_image_fmt
                 t_obj.save_texture = has_baked_texture
@@ -4748,6 +4790,7 @@ def run_reconstruction(
 
             if export_glb and chunk.model:
                 t_glb = Metashape.Tasks.ExportModel()
+                _apply_model_georef_to_task(t_glb, model_georef)
                 t_glb.format = Metashape.ModelFormat.ModelFormatGLTF
                 t_glb.save_texture = has_baked_texture
                 t_glb.embed_texture = has_baked_texture
@@ -4759,6 +4802,7 @@ def run_reconstruction(
             if export_fbx and chunk.model:
                 fbx_out = os.path.join(output_dir, f"{project_name}.fbx")
                 t_fbx = Metashape.Tasks.ExportModel()
+                _apply_model_georef_to_task(t_fbx, model_georef)
                 t_fbx.format = Metashape.ModelFormat.ModelFormatFBX
                 t_fbx.save_texture = has_baked_texture
                 t_fbx.save_normals = True
@@ -4769,6 +4813,7 @@ def run_reconstruction(
             if export_ply and chunk.model:
                 ply_out = os.path.join(output_dir, f"{project_name}_mesh.ply")
                 t_ply = Metashape.Tasks.ExportModel()
+                _apply_model_georef_to_task(t_ply, model_georef)
                 t_ply.format = Metashape.ModelFormat.ModelFormatPLY
                 t_ply.save_normals = True
                 t_ply.save_colors = True
@@ -4778,6 +4823,7 @@ def run_reconstruction(
             if export_dxf and chunk.model:
                 dxf_out = os.path.join(output_dir, f"{project_name}.dxf")
                 t_dxf = Metashape.Tasks.ExportModel()
+                _apply_model_georef_to_task(t_dxf, model_georef)
                 t_dxf.format = Metashape.ModelFormat.ModelFormatDXF
                 t_dxf.save_normals = True
                 t_dxf.path = get_cluster_export_path(dxf_out)
@@ -4899,6 +4945,7 @@ def run_reconstruction(
                 embed_texture=has_baked_texture,
                 save_normals=True,
                 save_colors=True,
+                **model_georef,
             )
             print(
                 f"  [7/7] [EXPORT] Saved binary GLB: {glb_out} ({os.path.getsize(glb_out) / (1024 * 1024):.2f} MB)",
@@ -4926,6 +4973,7 @@ def run_reconstruction(
                 save_texture=has_baked_texture,
                 save_normals=True,
                 save_colors=True,
+                **model_georef,
             )
             print(
                 f"  [7/7] [EXPORT] Saved Wavefront OBJ ({fmt_lower.upper()} textures): "
@@ -5026,6 +5074,7 @@ def run_reconstruction(
                 save_texture=has_baked_texture,
                 save_normals=True,
                 save_colors=True,
+                **model_georef,
             )
             print(
                 f"  [7/7] [EXPORT] Saved FBX: {fbx_out} ({os.path.getsize(fbx_out) / (1024 * 1024):.2f} MB)", flush=True
@@ -5040,7 +5089,13 @@ def run_reconstruction(
         ply_out = os.path.join(output_dir, f"{project_name}_mesh.ply")
         print(f"  [7/7] [EXPORT] Exporting Stanford PLY to: {ply_out}...", flush=True)
         try:
-            chunk.exportModel(ply_out, format=Metashape.ModelFormat.ModelFormatPLY, save_normals=True, save_colors=True)
+            chunk.exportModel(
+                ply_out,
+                format=Metashape.ModelFormat.ModelFormatPLY,
+                save_normals=True,
+                save_colors=True,
+                **model_georef,
+            )
             print(
                 f"  [7/7] [EXPORT] Saved PLY: {ply_out} ({os.path.getsize(ply_out) / (1024 * 1024):.2f} MB)", flush=True
             )
@@ -5054,7 +5109,7 @@ def run_reconstruction(
         dxf_out = os.path.join(output_dir, f"{project_name}.dxf")
         print(f"  [7/7] [EXPORT] Exporting AutoCAD DXF to: {dxf_out}...", flush=True)
         try:
-            chunk.exportModel(dxf_out, format=Metashape.ModelFormat.ModelFormatDXF, save_normals=True)
+            chunk.exportModel(dxf_out, format=Metashape.ModelFormat.ModelFormatDXF, save_normals=True, **model_georef)
             print(
                 f"  [7/7] [EXPORT] Saved DXF: {dxf_out} ({os.path.getsize(dxf_out) / (1024 * 1024):.2f} MB)", flush=True
             )

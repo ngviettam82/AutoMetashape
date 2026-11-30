@@ -764,9 +764,7 @@ class ClusterSupervisor:
                             ticket_rel_output_dir=rel_out_dir,
                             allow_hidden_ticket=False,
                         )
-                        dispatch_desc = (
-                            f"centralized, {len(net_tasks)} tasks, worker_limit={eff_lim or 'ALL'}"
-                        )
+                        dispatch_desc = f"centralized, {len(net_tasks)} tasks, worker_limit={eff_lim or 'ALL'}"
                     else:
                         if not os.path.exists(psx_path) and hasattr(Metashape, "Document"):
                             doc = Metashape.Document()

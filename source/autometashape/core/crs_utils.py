@@ -577,3 +577,127 @@ def transform_wgs84_location_to_crs(
         return (tx, ty, tz)
     except Exception:
         return None
+
+
+def build_model_export_georef(
+    chunk: Any,
+    target_crs: Any,
+    fallback_lonlat: tuple[float, float] | None = None,
+    metashape_mod: Any = None,
+    shift_step_m: float = 100.0,
+) -> dict[str, Any]:
+    """Build ``exportModel`` ``crs``/``shift`` kwargs so exported meshes carry true projected coordinates.
+
+    Returns ``{}`` when ``target_crs`` is missing, local/engineering, or non-linear (the mesh then keeps
+    Metashape's local coordinates). Otherwise returns ``{"crs": target_crs}`` plus a horizontal ``shift``
+    (rounded to ``shift_step_m``, vertical 0) taken from the chunk region centre, or from
+    ``fallback_lonlat`` when the chunk is still an empty stub. Every exported vertex is
+    ``true_coordinate - shift`` so float32 formats (GLB/FBX) keep sub-millimetre precision.
+    """
+    if target_crs is None or is_local_or_engineering_crs(target_crs) or not is_linear_crs(target_crs):
+        return {}
+    ms = metashape_mod
+    if ms is None:
+        try:
+            import Metashape as ms_mod
+
+            ms = ms_mod
+        except ImportError:
+            ms = None
+    out: dict[str, Any] = {"crs": target_crs}
+    if ms is None or not hasattr(ms, "Vector"):
+        return out
+
+    cx: float | None = None
+    cy: float | None = None
+    # An empty stub chunk has an identity transform and zero region; its centre is meaningless.
+    stub_cams = getattr(chunk, "cameras", None)
+    try:
+        chunk_is_stub = stub_cams is not None and len(stub_cams) == 0
+    except TypeError:
+        chunk_is_stub = False
+    try:
+        matrix = getattr(getattr(chunk, "transform", None), "matrix", None)
+        region = getattr(chunk, "region", None)
+        if (
+            not chunk_is_stub
+            and matrix is not None
+            and region is not None
+            and getattr(region, "center", None) is not None
+        ):
+            projected = target_crs.project(matrix.mulp(region.center))
+            px, py = float(projected.x), float(projected.y)
+            if math.isfinite(px) and math.isfinite(py):
+                cx, cy = px, py
+    except Exception:
+        cx = cy = None
+    if cx is None and fallback_lonlat is not None:
+        located = transform_wgs84_location_to_crs(
+            (float(fallback_lonlat[0]), float(fallback_lonlat[1]), 0.0), target_crs, metashape_mod=ms
+        )
+        if located is not None:
+            cx, cy = located[0], located[1]
+    if cx is not None and cy is not None and shift_step_m > 0.0:
+        try:
+            out["shift"] = ms.Vector(
+                [round(cx / shift_step_m) * shift_step_m, round(cy / shift_step_m) * shift_step_m, 0.0]
+            )
+        except Exception:
+            pass
+    return out
+
+
+def describe_model_georef(georef: dict[str, Any]) -> dict[str, Any]:
+    """Return a JSON-serializable description (WKT, authority, shift) of an export georef dict."""
+    crs = georef.get("crs") if isinstance(georef, dict) else None
+    if crs is None:
+        return {}
+    shift = georef.get("shift")
+    shift_xyz: list[float] | None = None
+    if shift is not None:
+        try:
+            shift_xyz = [float(shift[0]), float(shift[1]), float(shift[2])]
+        except Exception:
+            shift_xyz = None
+    wkt = getattr(crs, "wkt", "")
+    authority = getattr(crs, "authority", "")
+    name = getattr(crs, "name", "")
+    return {
+        "crs_name": name if isinstance(name, str) else "",
+        "crs_authority": authority if isinstance(authority, str) else "",
+        "crs_wkt": wkt if isinstance(wkt, str) else "",
+        "shift": shift_xyz,
+    }
+
+
+def write_model_georef_sidecar(output_dir: str, project_name: str, georef: dict[str, Any]) -> list[str]:
+    """Write ``<project>_model_georef.json`` and ``<project>_model.prj`` next to exported meshes.
+
+    The JSON documents the CRS and the ``shift`` that must be added to model vertices to recover true
+    projected coordinates; the ``.prj`` carries the CRS WKT for GIS tools. Returns written paths.
+    """
+    import json
+    import os
+
+    info = describe_model_georef(georef) if "crs_wkt" not in georef else dict(georef)
+    if not info or not output_dir or not project_name:
+        return []
+    written: list[str] = []
+    os.makedirs(output_dir, exist_ok=True)
+    shift = info.get("shift")
+    payload = {
+        **info,
+        "vertex_to_world": "world_xyz = model_xyz + shift" if shift else "world_xyz = model_xyz",
+        "vertical": "Z is height in the vertical datum of crs_wkt (WGS 84 ellipsoidal height unless compound)",
+    }
+    json_path = os.path.join(output_dir, f"{project_name}_model_georef.json")
+    with open(json_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+    written.append(json_path)
+    wkt = info.get("crs_wkt")
+    if isinstance(wkt, str) and wkt.strip():
+        prj_path = os.path.join(output_dir, f"{project_name}_model.prj")
+        with open(prj_path, "w", encoding="utf-8") as fh:
+            fh.write(wkt.strip())
+        written.append(prj_path)
+    return written

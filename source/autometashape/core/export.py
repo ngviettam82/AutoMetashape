@@ -326,6 +326,32 @@ def _build_metric_ortho_projection(chunk):
     return proj
 
 
+def _select_model_export_georef(chunk) -> dict:
+    """Return ``exportModel`` ``crs``/``shift`` kwargs so meshes are exported in projected world coordinates.
+
+    Projected and compound/geoid chunk CRSs are kept as-is; geographic chunks use the metric UTM CRS shared with
+    the orthomosaic. Local/unreferenced chunks return ``{}`` and keep Metashape's local coordinates.
+    """
+    try:
+        from autometashape.core.crs_utils import build_model_export_georef
+
+        cur_crs = getattr(chunk, "crs", None)
+        if cur_crs is None or _is_local_or_unreferenced_crs(cur_crs):
+            return {}
+        if is_projected_crs(cur_crs) or is_compound_or_geoid_crs(cur_crs):
+            target_crs = cur_crs
+        else:
+            proj = _build_metric_ortho_projection(chunk)
+            target_crs = getattr(proj, "crs", None) if proj is not None else None
+        return build_model_export_georef(chunk, target_crs, metashape_mod=Metashape)
+    except Exception as exc_georef:
+        print(
+            f"  [Model Georef] Note: georeferenced model export unavailable ({exc_georef}); using local coordinates.",
+            flush=True,
+        )
+        return {}
+
+
 def _select_point_cloud_export_crs(chunk):
     """Select a projected metric CRS when exporting point clouds from a geographic CRS."""
     cur_crs = getattr(chunk, "crs", None)
@@ -679,6 +705,24 @@ def _export_opened_document(
             except Exception as e_lt:
                 print(f"  [WARNING] Texture delighting issue: {e_lt}. Continuing...", flush=True)
 
+    model_georef = (
+        _select_model_export_georef(chunk)
+        if (chunk.model and (export_glb or export_obj or export_fbx or export_ply or export_dxf))
+        else {}
+    )
+    if model_georef.get("crs") is not None:
+        print(
+            f"  [Model Georef] Exporting meshes in {getattr(model_georef['crs'], 'name', 'projected CRS')} "
+            f"(shift={model_georef.get('shift')}).",
+            flush=True,
+        )
+        try:
+            from autometashape.core.crs_utils import write_model_georef_sidecar
+
+            write_model_georef_sidecar(output_dir, project_name, model_georef)
+        except Exception as exc_sidecar:
+            print(f"  [Model Georef] [WARNING] Could not write georef sidecar: {exc_sidecar}", flush=True)
+
     glb_out = os.path.join(output_dir, f"{project_name}.glb")
     obj_out = os.path.join(output_dir, f"{project_name}.obj")
 
@@ -694,6 +738,7 @@ def _export_opened_document(
             embed_texture=has_baked_texture,
             save_normals=True,
             save_colors=True,
+            **model_georef,
         )
         glb_size = os.path.getsize(glb_out) / (1024 * 1024)
         print(f"  Saved: {glb_out} ({glb_size:.2f} MB) in {(time.time() - t_glb):.1f}s.", flush=True)
@@ -717,6 +762,7 @@ def _export_opened_document(
             save_texture=has_baked_texture,
             save_normals=True,
             save_colors=True,
+            **model_georef,
         )
         obj_size = os.path.getsize(obj_out) / (1024 * 1024)
         print(f"  Saved: {obj_out} ({obj_size:.2f} MB) in {(time.time() - t_obj):.1f}s.", flush=True)
@@ -874,6 +920,7 @@ def _export_opened_document(
                 save_texture=has_baked_texture,
                 save_normals=True,
                 save_colors=True,
+                **model_georef,
             )
             print(f"  Saved FBX: {fbx_out} ({os.path.getsize(fbx_out) / (1024 * 1024):.2f} MB)", flush=True)
         except Exception as e_fbx:
@@ -884,7 +931,13 @@ def _export_opened_document(
         ply_out = os.path.join(output_dir, f"{project_name}_mesh.ply")
         print(f"\n[PLY] Exporting Stanford PLY to: {ply_out}...", flush=True)
         try:
-            chunk.exportModel(ply_out, format=Metashape.ModelFormat.ModelFormatPLY, save_normals=True, save_colors=True)
+            chunk.exportModel(
+                ply_out,
+                format=Metashape.ModelFormat.ModelFormatPLY,
+                save_normals=True,
+                save_colors=True,
+                **model_georef,
+            )
             print(f"  Saved PLY: {ply_out} ({os.path.getsize(ply_out) / (1024 * 1024):.2f} MB)", flush=True)
         except Exception as e_ply:
             print(f"  [WARNING] PLY export issue: {e_ply}", flush=True)
@@ -894,7 +947,7 @@ def _export_opened_document(
         dxf_out = os.path.join(output_dir, f"{project_name}.dxf")
         print(f"\n[DXF] Exporting AutoCAD DXF to: {dxf_out}...", flush=True)
         try:
-            chunk.exportModel(dxf_out, format=Metashape.ModelFormat.ModelFormatDXF, save_normals=True)
+            chunk.exportModel(dxf_out, format=Metashape.ModelFormat.ModelFormatDXF, save_normals=True, **model_georef)
             print(f"  Saved DXF: {dxf_out} ({os.path.getsize(dxf_out) / (1024 * 1024):.2f} MB)", flush=True)
         except Exception as e_dxf:
             print(f"  [WARNING] DXF export issue: {e_dxf}", flush=True)

@@ -27,6 +27,7 @@ from autometashape.core.alignment_hygiene import (
     sanitize_camera_gps,
     zero_unstable_lens_params,
 )
+from autometashape.core.crs_utils import write_model_georef_sidecar
 from autometashape.core.filtering import (
     auto_crop_camera_gps_square,
     auto_crop_to_main_structure,
@@ -99,9 +100,7 @@ def _resolve_shared_images_dir(
 
     env_src_root = (os.environ.get("AUTOMETASHAPE_SOURCE_ROOT") or "").strip()
     if env_src_root and is_unc_path(env_src_root) and _is_rel_posix_subpath(source_rel):
-        cand_src = os.path.normpath(
-            os.path.join(normalize_share_path(env_src_root), *source_rel.strip("/").split("/"))
-        )
+        cand_src = os.path.normpath(os.path.join(normalize_share_path(env_src_root), *source_rel.strip("/").split("/")))
         if os.path.isdir(cand_src):
             return cand_src
 
@@ -494,16 +493,24 @@ def run_centralized_finalize_stage(
     rel_status: str = "",
     network_path: str = "",
     rel_psx: str = "",
+    output_dir: str = "",
+    rel_output: str = "",
+    project_name: str = "",
+    model_georef: dict[str, Any] | None = None,
     **_extra: Any,
 ) -> dict[str, Any]:
-    """Centralized terminal RunScript stage: finalize ``_autometashape_status.json`` telemetry."""
+    """Centralized terminal RunScript stage: write model georef sidecars and finalize status telemetry."""
     worker_root = _get_worker_network_root(network_path)
+    georef_files: list[str] = []
+    if model_georef and model_georef.get("crs_wkt"):
+        eff_out = _resolve_under_worker_root(rel_output, output_dir, worker_root)
+        georef_files = write_model_georef_sidecar(eff_out, project_name, model_georef)
     fallback_psx = _resolve_under_worker_root(rel_psx, "", worker_root) if rel_psx else ""
     eff_status = _resolve_status_path(status_file, rel_status, network_path, fallback_psx)
     if eff_status:
         set_active_status_file(eff_status)
     try:
         emit_ipc_event(IPC_COMPLETE)
-        return {"status": "completed", "status_file": eff_status}
+        return {"status": "completed", "status_file": eff_status, "georef_files": georef_files}
     finally:
         set_active_status_file(None)

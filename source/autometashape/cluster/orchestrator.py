@@ -928,6 +928,8 @@ def build_unified_cluster_pipeline_tasks(
     export_path_fn=None,
     fallback_utm_epsg: int | None = None,
     post_align_task: Any = None,
+    fallback_lonlat: tuple[float, float] | None = None,
+    georef_out: dict[str, Any] | None = None,
 ) -> tuple[list, list[tuple[str, str, str]]]:
     """Assembles the complete sequence of photogrammetry pipeline tasks into a single unified batch."""
     if Metashape is None:
@@ -1097,6 +1099,16 @@ def build_unified_cluster_pipeline_tasks(
         is_linear_crs,
     )
 
+    # An empty stub chunk (cameras are ingested later on a worker) reports Metashape's placeholder
+    # "Local Coordinates" CRS, so the survey-derived UTM fallback must replace it.
+    stub_chunk = False
+    if chunk is not None and fallback_utm_epsg is not None:
+        stub_cams = getattr(chunk, "cameras", None)
+        try:
+            stub_chunk = stub_cams is not None and len(stub_cams) == 0
+        except TypeError:
+            stub_chunk = False
+
     def _build_proj_pair(preserve_vertical: bool) -> tuple[Any, Any]:
         p_obj = Metashape.OrthoProjection()
         raw_crs = getattr(chunk, "crs", None) if chunk else None
@@ -1236,6 +1248,7 @@ def build_unified_cluster_pipeline_tasks(
             and not isinstance(fallback_utm_epsg, bool)
             and (
                 sel_crs is None
+                or (stub_chunk and classify_crs(sel_crs) == "local")
                 or (
                     classify_crs(sel_crs) in ("geographic", "geocentric")
                     and not (preserve_vertical and is_compound_or_geoid_crs(sel_crs))
@@ -1266,7 +1279,8 @@ def build_unified_cluster_pipeline_tasks(
             target_crs is not None
             and target_crs is not raw_chunk_crs
             and (
-                (raw_chunk_crs is None and fallback_utm_epsg is not None)
+                (raw_chunk_crs is None or (stub_chunk and classify_crs(raw_chunk_crs) == "local"))
+                and fallback_utm_epsg is not None
                 or (
                     raw_chunk_crs is not None
                     and classify_crs(raw_chunk_crs) in ("geographic", "geocentric")
@@ -1276,6 +1290,25 @@ def build_unified_cluster_pipeline_tasks(
         )
         else None
     )
+
+    model_georef: dict[str, Any] = {}
+    try:
+        from autometashape.core.crs_utils import build_model_export_georef, describe_model_georef
+
+        model_georef = build_model_export_georef(
+            chunk, dem_crs, fallback_lonlat=fallback_lonlat, metashape_mod=Metashape
+        )
+    except Exception:
+        model_georef = {}
+
+    def _georef_model_task(task: Any) -> Any:
+        if model_georef.get("crs") is not None:
+            task.crs = model_georef["crs"]
+            if model_georef.get("shift") is not None:
+                task.shift = model_georef["shift"]
+            if georef_out is not None:
+                georef_out.update(describe_model_georef(model_georef))
+        return task
 
     # 7. Digital Elevation Model (DEM)
     if build_dem:
@@ -1338,7 +1371,7 @@ def build_unified_cluster_pipeline_tasks(
     has_pc_asset = build_point_cloud or _has_dense_points(chunk)
 
     if export_obj and has_model_asset:
-        t_obj = Metashape.Tasks.ExportModel()
+        t_obj = _georef_model_task(Metashape.Tasks.ExportModel())
         t_obj.format = Metashape.ModelFormat.ModelFormatOBJ
         t_obj.texture_format = tex_image_fmt
         t_obj.save_texture = has_tex_asset
@@ -1349,7 +1382,7 @@ def build_unified_cluster_pipeline_tasks(
         stage_info.append(("ExportModel", "export", f"Exporting Wavefront OBJ + {fmt_lower.upper()} Atlas"))
 
     if export_glb and has_model_asset:
-        t_glb = Metashape.Tasks.ExportModel()
+        t_glb = _georef_model_task(Metashape.Tasks.ExportModel())
         t_glb.format = Metashape.ModelFormat.ModelFormatGLTF
         t_glb.save_texture = has_tex_asset
         t_glb.embed_texture = has_tex_asset
@@ -1360,7 +1393,7 @@ def build_unified_cluster_pipeline_tasks(
         stage_info.append(("ExportModel", "export", "Exporting Binary glTF (.glb)"))
 
     if export_fbx and has_model_asset:
-        t_fbx = Metashape.Tasks.ExportModel()
+        t_fbx = _georef_model_task(Metashape.Tasks.ExportModel())
         t_fbx.format = Metashape.ModelFormat.ModelFormatFBX
         t_fbx.save_texture = has_tex_asset
         t_fbx.save_normals = True
@@ -1370,7 +1403,7 @@ def build_unified_cluster_pipeline_tasks(
         stage_info.append(("ExportModel", "export", "Exporting Autodesk FBX"))
 
     if export_ply and has_model_asset:
-        t_ply = Metashape.Tasks.ExportModel()
+        t_ply = _georef_model_task(Metashape.Tasks.ExportModel())
         t_ply.format = Metashape.ModelFormat.ModelFormatPLY
         t_ply.save_normals = True
         t_ply.save_colors = True
@@ -1379,7 +1412,7 @@ def build_unified_cluster_pipeline_tasks(
         stage_info.append(("ExportModel", "export", "Exporting Stanford PLY Mesh"))
 
     if export_dxf and has_model_asset:
-        t_dxf = Metashape.Tasks.ExportModel()
+        t_dxf = _georef_model_task(Metashape.Tasks.ExportModel())
         t_dxf.format = Metashape.ModelFormat.ModelFormatDXF
         t_dxf.save_normals = True
         t_dxf.path = get_exp_path(dxf_out)
@@ -1592,6 +1625,16 @@ def build_centralized_cluster_batch_tasks(
         except (TypeError, ValueError):
             fallback_utm_epsg = None
 
+    fallback_lonlat: tuple[float, float] | None = None
+    if isinstance(eff_physics, dict):
+        try:
+            ph_lon, ph_lat = eff_physics.get("median_lon"), eff_physics.get("median_lat")
+            if ph_lon is not None and ph_lat is not None:
+                fallback_lonlat = (float(ph_lon), float(ph_lat))
+        except (TypeError, ValueError):
+            fallback_lonlat = None
+    model_georef_info: dict[str, Any] = {}
+
     raw_key = getattr(chunk, "key", 0) if chunk is not None else 0
     target_chunk_key = int(raw_key) if isinstance(raw_key, int) and not isinstance(raw_key, bool) else 0
 
@@ -1723,6 +1766,8 @@ def build_centralized_cluster_batch_tasks(
         export_path_fn=_export_path_fn,
         fallback_utm_epsg=fallback_utm_epsg,
         post_align_task=(post_align_rs if needs_match_align else None),
+        fallback_lonlat=fallback_lonlat,
+        georef_out=model_georef_info,
     )
 
     if not needs_match_align and post_align_rs is not None:
@@ -1749,6 +1794,10 @@ def build_centralized_cluster_batch_tasks(
             "rel_status": rel_status,
             "network_path": network_path,
             "rel_psx": rel_psx,
+            "output_dir": output_dir,
+            "rel_output": rel_output,
+            "project_name": project_name,
+            "model_georef": model_georef_info,
         },
         gpu_support=False,
         metashape_mod=eff_ms,
