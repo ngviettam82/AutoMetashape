@@ -12,7 +12,7 @@ import math
 import os
 import re
 import struct
-import sys
+import unicodedata
 
 from autometashape.core.crs_utils import classify_crs, compute_metric_epsg
 
@@ -38,12 +38,11 @@ def _is_same_or_subpath(child: str, parent: str) -> bool:
     """Return True if ``child`` equals or is nested inside ``parent`` (boundary-safe)."""
     if not child or not parent:
         return False
+    from autometashape.cluster.staging import _norm_resolved_path
+
     try:
-        abs_c = os.path.normpath(os.path.abspath(child))
-        abs_p = os.path.normpath(os.path.abspath(parent))
-        if sys.platform == "win32":
-            abs_c = abs_c.lower()
-            abs_p = abs_p.lower()
+        abs_c = _norm_resolved_path(os.path.abspath(child))
+        abs_p = _norm_resolved_path(os.path.abspath(parent))
         return os.path.commonpath([abs_c, abs_p]) == abs_p
     except ValueError:
         return False
@@ -512,28 +511,37 @@ def extract_image_telemetry(img_path: str) -> dict:
                 for k, v in exif_raw.items():
                     tag_name = ExifTags.TAGS.get(k, k)
                     if tag_name == "Make" and isinstance(v, str):
-                        meta["make"] = v.strip()
+                        meta["make"] = v.split("\x00", 1)[0].strip()
                     elif tag_name == "Model" and isinstance(v, str):
-                        meta["model"] = v.strip()
+                        meta["model"] = v.split("\x00", 1)[0].strip()
                     elif tag_name == "FocalLength":
                         try:
-                            meta["focal_length"] = float(v)
-                        except (ValueError, TypeError):
+                            val = float(v)
+                            if math.isfinite(val) and val > 0.0:
+                                meta["focal_length"] = val
+                        except (ValueError, TypeError, ZeroDivisionError):
                             pass
                     elif tag_name == "FocalLengthIn35mmFilm":
                         try:
-                            meta["focal_35mm"] = float(v)
-                        except (ValueError, TypeError):
+                            val = float(v)
+                            if math.isfinite(val) and val > 0.0:
+                                meta["focal_35mm"] = val
+                        except (ValueError, TypeError, ZeroDivisionError):
                             pass
                     elif tag_name in ("ISOSpeedRatings", "PhotographicSensitivity"):
                         try:
-                            meta["iso"] = int(v)
-                        except (ValueError, TypeError):
+                            raw_iso = v[0] if isinstance(v, (list, tuple)) else v
+                            iso_val = int(raw_iso)
+                            if iso_val > 0:
+                                meta["iso"] = iso_val
+                        except (ValueError, TypeError, IndexError, ZeroDivisionError):
                             pass
                     elif tag_name == "ExposureTime":
                         try:
-                            meta["exposure_time"] = float(v)
-                        except (ValueError, TypeError):
+                            val = float(v)
+                            if math.isfinite(val) and val > 0.0:
+                                meta["exposure_time"] = val
+                        except (ValueError, TypeError, ZeroDivisionError):
                             pass
 
                 # Nested EXIF SubIFD inspection for focal lengths, ISO, and exposure time
@@ -560,8 +568,10 @@ def extract_image_telemetry(img_path: str) -> dict:
                         if 34855 in exif_ifd and meta["iso"] is None:
                             try:
                                 raw_iso = exif_ifd[34855]
-                                meta["iso"] = int(raw_iso[0] if isinstance(raw_iso, (list, tuple)) else raw_iso)
-                            except (ValueError, TypeError, IndexError):
+                                iso_val = int(raw_iso[0] if isinstance(raw_iso, (list, tuple)) else raw_iso)
+                                if iso_val > 0:
+                                    meta["iso"] = iso_val
+                            except (ValueError, TypeError, IndexError, ZeroDivisionError):
                                 pass
                         if 33434 in exif_ifd and meta["exposure_time"] is None:
                             try:
@@ -789,14 +799,14 @@ def parse_exclude_folder_patterns(exclude_folders: str | list[str] | tuple[str, 
         items = []
         for entry in exclude_folders:
             items.extend(str(entry).split(","))
-    return tuple(tok.strip().lower() for tok in items if tok and tok.strip())
+    return tuple(unicodedata.normalize("NFC", tok.strip()).lower() for tok in items if tok and tok.strip())
 
 
 def _dir_matches_exclude_patterns(dir_name: str, patterns: tuple[str, ...]) -> bool:
     """Return True if a directory name matches any case-insensitive exclusion pattern."""
     if not patterns:
         return False
-    low = dir_name.lower()
+    low = unicodedata.normalize("NFC", dir_name).lower()
     return any(pat in low for pat in patterns)
 
 
@@ -966,6 +976,11 @@ def discover_image_subfolder_groups(
     except Exception as e:
         raise ValueError(f"Cannot access images directory '{images_dir}': {e}") from e
 
+    from autometashape.cluster.staging import _is_safe_real_subdir, _safe_norm_realpath
+
+    root_real = _safe_norm_realpath(images_dir)
+    visited_real: set[str] = {root_real}
+
     for entry in entries:
         full_path = os.path.join(images_dir, entry)
         if os.path.isdir(full_path):
@@ -973,20 +988,24 @@ def discover_image_subfolder_groups(
             # Skip output dir, hidden dirs, '*.files' Metashape asset dirs, and 'model*' export dirs
             if _is_ignored_survey_dir(entry) or (exclude_output and _is_same_or_subpath(abs_sub, abs_output)):
                 continue
+            if not _is_safe_real_subdir(root_real, root_real, entry, full_path, visited_real):
+                continue
             if _dir_matches_exclude_patterns(entry, exclude_patterns):
                 excluded_dirs.append(entry)
                 continue
 
             sub_imgs = []
             for r, dirs, files in os.walk(full_path):
+                cur_r_real = _safe_norm_realpath(r)
                 kept_dirs = []
-                for d in dirs:
-                    if _is_ignored_survey_dir(d) or (
-                        exclude_output and _is_same_or_subpath(os.path.join(r, d), abs_output)
-                    ):
+                for d in sorted(dirs):
+                    d_path = os.path.join(r, d)
+                    if _is_ignored_survey_dir(d) or (exclude_output and _is_same_or_subpath(d_path, abs_output)):
+                        continue
+                    if not _is_safe_real_subdir(cur_r_real, root_real, d, d_path, visited_real):
                         continue
                     if _dir_matches_exclude_patterns(d, exclude_patterns):
-                        excluded_dirs.append(os.path.relpath(os.path.join(r, d), images_dir).replace("\\", "/"))
+                        excluded_dirs.append(os.path.relpath(d_path, images_dir).replace("\\", "/"))
                         continue
                     kept_dirs.append(d)
                 dirs[:] = kept_dirs
@@ -1014,14 +1033,21 @@ def discover_image_subfolder_groups(
 
     if not groups and not excluded_dirs:
         all_imgs = []
+        fallback_visited: set[str] = {root_real}
         for r, dirs, files in os.walk(images_dir):
-            dirs[:] = [
-                d
-                for d in dirs
-                if not _is_ignored_survey_dir(d)
-                and not _dir_matches_exclude_patterns(d, exclude_patterns)
-                and not (exclude_output and _is_same_or_subpath(os.path.join(r, d), abs_output))
-            ]
+            cur_r_real = _safe_norm_realpath(r)
+            kept_fb: list[str] = []
+            for d in sorted(dirs):
+                d_path = os.path.join(r, d)
+                if (
+                    _is_ignored_survey_dir(d)
+                    or (exclude_output and _is_same_or_subpath(d_path, abs_output))
+                    or not _is_safe_real_subdir(cur_r_real, root_real, d, d_path, fallback_visited)
+                    or _dir_matches_exclude_patterns(d, exclude_patterns)
+                ):
+                    continue
+                kept_fb.append(d)
+            dirs[:] = kept_fb
             for f in files:
                 if _is_supported_image_file(f):
                     all_imgs.append(os.path.join(r, f))
@@ -1358,6 +1384,9 @@ def analyze_survey_physics(
     # Geographic footprint and relief ratio (outlier-trimmed via MAD to reject corrupt GPS frames)
     span_m = 0.0
     alt_span_m = 0.0
+    med_lat_out: float | None = None
+    med_lon_out: float | None = None
+    utm_epsg_out: int | None = None
     if has_gps and len(lats) >= 2:
         mean_lon = math.degrees(
             math.atan2(sum(math.sin(math.radians(x)) for x in lons), sum(math.cos(math.radians(x)) for x in lons))
@@ -1382,6 +1411,11 @@ def analyze_survey_physics(
             if len(trim_pairs) >= 4:
                 eff_lats = [p[0] for p in trim_pairs]
                 eff_dlons = [p[1] for p in trim_pairs]
+        s_eff_lats = sorted(eff_lats)
+        s_eff_dlons = sorted(eff_dlons)
+        med_lat_out = float(s_eff_lats[len(s_eff_lats) // 2])
+        med_lon_out = ((mean_lon + float(s_eff_dlons[len(s_eff_dlons) // 2]) + 180.0) % 360.0) - 180.0
+        utm_epsg_out = compute_utm_epsg(med_lon_out, med_lat_out)
         min_lat, max_lat = min(eff_lats), max(eff_lats)
         min_lon = mean_lon + min(eff_dlons)
         max_lon = mean_lon + max(eff_dlons)
@@ -1399,6 +1433,10 @@ def analyze_survey_physics(
                 if len(trim_alts) >= 4:
                     eff_alts = trim_alts
             alt_span_m = max(eff_alts) - min(eff_alts)
+    elif has_gps and len(lats) == 1:
+        med_lat_out = float(lats[0])
+        med_lon_out = float(lons[0])
+        utm_epsg_out = compute_utm_epsg(med_lon_out, med_lat_out)
 
     relief_ratio = (alt_span_m / max(span_m, 1.0)) if span_m > 0 else 0.0
 
@@ -1490,6 +1528,9 @@ def analyze_survey_physics(
         "highlight_clip_ratio": rad["highlight_clip_ratio"],
         "delighting_recommended": rad["delighting_recommended"],
         "cameras_detected": list(cameras_detected),
+        "median_lat": med_lat_out,
+        "median_lon": med_lon_out,
+        "utm_epsg": utm_epsg_out,
     }
 
 

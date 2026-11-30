@@ -87,9 +87,10 @@ flowchart TD
 
 ### 2. Local NVMe Scratch Staging, Independent Mode & Offline Open3D Bridge Runtime
 
-1. **Canonical Cluster Defaults (Both Enabled by Default)**:
-   - **Independent Project Mode (`--network-independent-workers`, `worker_limit=1`)**: Each project runs atomically on 1 dedicated worker (zero worker hopping or SMB stage syncs; opt out via `--no-network-independent-workers --sequential` only for centralized stage-by-stage distribution on a single mega-survey).
-   - **Local NVMe Scratch Staging (`--local-scratch-staging` / `--stage-local`)**: Workers automatically select the fastest internal fixed non-system NVMe/SATA volume with `>= 100 GB` free (`--min-scratch-free-gb`), rejecting mapped network drives (`DRIVE_REMOTE`), removable media, and external USB/FireWire/SD/MMC enclosures (`BusTypeUsb`), and safely falling back to direct network output when local headroom is below threshold. Only pass `--no-local-scratch-staging` for standalone host-pinned runs.
+1. **Canonical Cluster Dispatch Modes & Scratch Staging**:
+   - **Independent Project Mode (Default, `--network-independent-workers`, `worker_limit=1`)**: Each project runs atomically on 1 dedicated worker (zero worker hopping or SMB stage syncs; highest throughput when queued projects `>=` workers).
+   - **Centralized Multi-Worker Concurrent Mode (`--centralized`, `worker_limit=ALL`)**: Available via `submit_cluster_batch.py --centralized` and `cluster_supervisor.py --centralized`. Subdivides heavy GPU/compute stages (`MatchPhotos`, `AlignCameras`, `BuildDepthMaps`, `BuildModel`, `BuildOrthomosaic`) across all available workers while automatically overlapping the next queued project whenever a project enters single-node stages (`BuildUV`, `BuildTexture`, `ExportModel`, `ExportRaster`), with full Pro hygiene + Open3D ICP bridge + chunk-key reconciliation parity (`reconcile_staged_psx_chunk_id`). Opt out to blocking sequential dispatch only via `--no-network-independent-workers --sequential`.
+   - **Local NVMe Scratch Staging (`--local-scratch-staging` / `--stage-local`, Independent Mode)**: Workers automatically select the fastest internal fixed non-system NVMe/SATA volume with `>= 100 GB` free (`--min-scratch-free-gb`), rejecting mapped network drives (`DRIVE_REMOTE`), removable media, and external USB/FireWire/SD/MMC enclosures (`BusTypeUsb`), and safely falling back to direct network output when local headroom is below threshold. Pass `--no-local-scratch-staging` for host-pinned runs; `--centralized` always operates directly on shared storage.
 2. **Staged PSX Chunk-ID Reconciliation & Atomic Deliverable Sync**: Before replacing `.files/` on Result Share, `reconcile_staged_psx_chunk_id()` aligns single ICP-merged chunk directories (e.g. `3/` -> `0/`) with the shared `.psx` stub (`project.zip/doc.xml`) so post-`RunScript` commits never trigger `Can't open file: .../0/chunk.zip`. Deliverables sync atomically, `_autometashape_status.json` finalizes `status="completed"` (`progress=100.0`), and PID+hash-isolated local scratch is purged cleanly.
 3. **Portable Offline Open3D Bridge Runtime (`.cluster/bridge_runtime/`)**:
    - Supports Stage-4 Zero-Neural CPU Open3D Sim(3) ICP (`source/autometashape/core/icp_bridge.py` + `icp_worker.py`) on bare workers with **no system Python, no PyTorch, no CUDA toolkit, no admin rights, and no internet**.
@@ -102,26 +103,41 @@ Never compose ad-hoc dispatch scripts in chat or scratch directories — strictl
 
 1. **Single-Project Canonical Dispatch (`scripts/submit_cluster_batch.py`)**:
    - **Pre-Flight Physical Materialization Invariant**: Validates images, saves `<project>.psx` on Result Share, verifies `os.path.isfile(psx_path)`, releases locks via `doc.clear()`, and dispatches through idempotent `safe_create_cluster_batch()`.
-   - Defaults to `pro` preset (`50K` keypoints, `40K` tiepoints, `2K/MPx`, `k4=b1=b2=0`, 16×8K textures, 5 cm/px ortho, dense point cloud opt-in), `worker_limit=1`, `local_scratch=True`, and all folders included (natively bridging `Manual/` via hygiene + Open3D ICP; optional `--exclude-folders` includes a legacy-worker shim).
+   - Defaults to `pro` preset (`50K` keypoints, `40K` tiepoints, `2K/MPx`, `k4=b1=b2=0`, 16×8K textures, 5 cm/px ortho, dense point cloud opt-in), `worker_limit=1` (or unlimited/`ALL` with `--centralized`), `local_scratch=True`, and all folders included (natively bridging `Manual/` via hygiene + Open3D ICP; optional `--exclude-folders` includes a legacy-worker shim).
    - **Staged Pausing**: Pass `--start-paused` to hold newly queued batches behind a pending remote fleet update until all target workers reboot onto the new commit.
    - **Canonical Folder-Name Dispatch & Post-Release Lock Cleanup**: Always submits under the exact canonical folder-name `<project>.psx` (attaching safely unless `--force` is passed, and preserving operator-paused batches on `not force`). When `--force` replaces a batch or clears an aborted server entry, `safe_create_cluster_batch()` deterministically reaps any holding worker via watchdog `.abort`, polls `findBatch(rel_psx) is None`, and removes any leftover `<project>.files/lock` ONLY after release (failing cleanly on `WinError 32` if still held). Silent renaming to `.cluster/tickets/` is disabled by default (`--allow-hidden-ticket` is explicit opt-in only).
    ```powershell
+   # Independent Mode (worker_limit=1, Local NVMe Scratch):
    python scripts/submit_cluster_batch.py `
        --images "\\HOST_PC\DataSSD\Survey_0167" `
        --output "\\HOST_PC\ResultSSD\Survey_0167" `
        --root "\\HOST_PC\ResultSSD" `
        --preset pro --ortho-resolution 0.05 --priority 50
+
+   # Centralized Multi-Worker Concurrent Mode (worker_limit=ALL, single or --source-share batch):
+   python scripts/submit_cluster_batch.py --centralized `
+       --source-share "\\HOST_PC\DataSSD\Batch_A" `
+       --result-share "\\HOST_PC\ResultSSD\Batch_A" `
+       --preset pro --ortho-resolution 0.05 --priority 50
    ```
 2. **Multi-Dataset Auto-Discovery & Queue Chaining (`scripts/cluster_supervisor.py`)**:
    - Auto-discovers projects from `--scan-dir`, Dual-SSD (`--source-share` + `--result-share`), or a JSON manifest (`--manifest queue.json`), automatically skipping auxiliary output folders (`model`, `output`, `result`, `temp`, `*.files`).
-   - Supports **Mode 2 (Independent Concurrent, default with `--network-enable`)** and **Mode 1 (Centralized / Local Sequential via `--sequential` / `--no-concurrent`)**.
+   - Supports **Mode 2 (Independent Concurrent, default with `--network-enable`)**, **Centralized Concurrent (`--centralized`, multi-worker subdivided + overlapping queues)**, and **Mode 1 (Centralized / Local Sequential via `--sequential` / `--no-concurrent`)**.
    - **Metashape 2.2.2 Infinite-Retry Defense**: Respects operator-paused workers passively, rejects zombie `error_count > 0` batches, and aborts errored tasks stuck in `state="inprogress"` with `error_count > 0`.
    ```powershell
+   # Independent Concurrent (default Mode 2):
    python scripts/cluster_supervisor.py `
        --source-share "\\HOST_PC\DataSSD\Batch_A" `
        --result-share "\\HOST_PC\ResultSSD\Batch_A" `
        --preset pro --ortho-resolution 0.05 --min-headroom-gb 50.0 `
        --network-enable --network-host 10.5.10.202
+
+   # Centralized Concurrent (multi-worker subdivided + overlapping queues):
+   python scripts/cluster_supervisor.py --centralized `
+       --source-share "\\HOST_PC\DataSSD\Batch_A" `
+       --result-share "\\HOST_PC\ResultSSD\Batch_A" `
+       --preset pro --ortho-resolution 0.05 --min-headroom-gb 50.0 `
+       --network-host 10.5.10.202
    ```
 3. **Hardened Checkpoint Resolution (`resolve_checkpoint_chunk(doc)`)**: On `--resume`, selects `Production_Reconstruction` first, falls back to the chunk with the highest aligned enabled camera count (`>= 2` skips alignment; `< 2` starts fresh cleanly).
 

@@ -36,18 +36,21 @@ from autometashape.cluster.dual_share import (
     validate_dual_share_topology,
 )
 from autometashape.cluster.hardware import (
+    _sanitize_port,
     connect_network_client,
     extract_unc_root,
     find_metashape_path,
-    format_host_port,
     is_healthy_online_worker,
     normalize_rpc_list_response,
+    resolve_cluster_server_address,
     split_host_port,
 )
 from autometashape.cluster.orchestrator import (
     _safe_abort_batch,
+    build_centralized_cluster_batch_tasks,
     build_monolithic_runscript_task,
     evaluate_cluster_batch_info,
+    materialize_and_build_centralized_batch_tasks,
     safe_create_cluster_batch,
 )
 from autometashape.cluster.staging import get_optimal_local_scratch_dir
@@ -108,23 +111,127 @@ def check_storage_headroom(target_path: str, min_headroom_gb: float = 50.0) -> T
         return False, 0.0
 
 
+_ASSET_BOOL_KEYS = frozenset(
+    (
+        "build_point_cloud",
+        "build_orthomosaic",
+        "build_dem",
+        "export_obj",
+        "export_ortho",
+        "export_glb",
+        "export_dem",
+        "export_point_cloud",
+        "export_report",
+    )
+)
+
+
 def _derive_default_expected_assets(extra_args: Optional[Dict[str, Any]] = None) -> List[str]:
     """Derive default deliverable verification targets from the job's enabled export flags."""
     extra = extra_args or {}
+
+    def _flag(key: str, default: bool) -> bool:
+        val = extra.get(key)
+        return default if val is None else bool(val)
+
     assets: List[str] = []
-    if extra.get("export_obj", True):
+    if _flag("export_obj", True):
         assets.append("obj")
-    if extra.get("export_glb", False):
+    if _flag("export_glb", False):
         assets.append("glb")
-    if extra.get("export_dem", False):
+    if _flag("export_dem", False):
         assets.append("dem")
-    if extra.get("export_ortho", True):
+    if _flag("export_ortho", True):
         assets.append("ortho")
-    if extra.get("export_point_cloud", False):
+    if _flag("export_point_cloud", False):
         assets.append("point_cloud")
-    if extra.get("export_report", False):
+    if _flag("export_report", False):
         assets.append("report")
     return assets if assets else ["psx"]
+
+
+def _build_asset_export_defaults(
+    expected_assets: Optional[List[str]],
+    extra_args: Optional[Dict[str, Any]] = None,
+    base_build_point_cloud: bool = False,
+) -> Dict[str, Any]:
+    """Derive default export/build flags matching expected assets and explicit extra_args overrides."""
+    extra = extra_args or {}
+    if expected_assets is None:
+        exp_set = {"obj", "ortho"}
+    else:
+        exp_set = {str(a).strip().lower() for a in expected_assets if str(a).strip()}
+
+    def _pick(key: str, default: bool) -> bool:
+        val = extra.get(key)
+        return bool(val) if val is not None else default
+
+    eff_export_obj = _pick("export_obj", "obj" in exp_set)
+    eff_export_ortho = _pick("export_ortho", "ortho" in exp_set)
+    eff_export_glb = _pick("export_glb", "glb" in exp_set)
+    eff_export_dem = _pick("export_dem", "dem" in exp_set)
+    eff_export_pc = _pick("export_point_cloud", "point_cloud" in exp_set)
+    eff_export_report = _pick("export_report", "report" in exp_set)
+
+    raw_conf = extra.get("filter_point_confidence")
+    try:
+        conf_active = raw_conf is not None and not isinstance(raw_conf, bool) and int(raw_conf) > 0
+    except (TypeError, ValueError):
+        conf_active = False
+
+    pc_needed = (
+        bool(base_build_point_cloud)
+        or eff_export_pc
+        or bool(extra.get("classify_ground"))
+        or bool(extra.get("classify_points"))
+        or conf_active
+    )
+    dem_needed = eff_export_dem or bool(extra.get("build_contours"))
+    ortho_needed = eff_export_ortho
+
+    return {
+        "build_point_cloud": _pick("build_point_cloud", pc_needed),
+        "build_orthomosaic": _pick("build_orthomosaic", ortho_needed),
+        "build_dem": _pick("build_dem", dem_needed),
+        "export_obj": eff_export_obj,
+        "export_ortho": eff_export_ortho,
+        "export_glb": eff_export_glb,
+        "export_dem": eff_export_dem,
+        "export_point_cloud": eff_export_pc,
+        "export_report": eff_export_report,
+    }
+
+
+def _build_dispatch_forward_kwargs(
+    job: QueueJob,
+    target_fn: Any,
+    excluded_keys: set[str],
+    map_local_scratch: bool = False,
+) -> Dict[str, Any]:
+    """Filter and normalize ``job.extra_args`` for a cluster task builder signature."""
+    sig = inspect.signature(target_fn)
+    forward_kwargs: Dict[str, Any] = {
+        k: v
+        for k, v in job.extra_args.items()
+        if k in sig.parameters and k not in excluded_keys and not (k in _ASSET_BOOL_KEYS and v is None)
+    }
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    for k, v in _build_asset_export_defaults(job.expected_assets, extra_args=job.extra_args).items():
+        if k in sig.parameters or accepts_var_kw:
+            raw_val = job.extra_args.get(k)
+            forward_kwargs.setdefault(k, bool(raw_val) if raw_val is not None else v)
+    if map_local_scratch and "local_scratch_staging" in job.extra_args and "local_scratch" not in forward_kwargs:
+        forward_kwargs["local_scratch"] = bool(job.extra_args["local_scratch_staging"])
+    if "faces" in job.extra_args and job.extra_args["faces"] is not None and "custom_faces" not in forward_kwargs:
+        forward_kwargs["custom_faces"] = job.extra_args["faces"]
+    if job.extra_args.get("no_crop") and "crop_method" not in forward_kwargs:
+        forward_kwargs["crop_method"] = "none"
+    if job.preset in ("pro", "building"):
+        forward_kwargs.setdefault("custom_faces", None)
+        forward_kwargs.setdefault("texture_pages", None)
+        forward_kwargs.setdefault("crop_method", None)
+        forward_kwargs.setdefault("depth_filtering", None)
+    return forward_kwargs
 
 
 class QueueJob:
@@ -299,8 +406,15 @@ class ClusterSupervisor:
                     }
                     is_net = bool(job.extra_args.get("network_enable"))
                     forward_kwargs = {
-                        k: v for k, v in job.extra_args.items() if k in sig_params and k not in reserved_keys
+                        k: v
+                        for k, v in job.extra_args.items()
+                        if k in sig_params and k not in reserved_keys and not (k in _ASSET_BOOL_KEYS and v is None)
                     }
+                    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                    for k, v in _build_asset_export_defaults(job.expected_assets, extra_args=job.extra_args).items():
+                        if (k in sig_params or accepts_var_kw) and k not in reserved_keys:
+                            raw_val = job.extra_args.get(k)
+                            forward_kwargs.setdefault(k, bool(raw_val) if raw_val is not None else v)
                     use_local_scratch = bool(
                         job.extra_args.get(
                             "local_scratch_staging",
@@ -309,8 +423,9 @@ class ClusterSupervisor:
                     )
                     if not is_net:
                         # Local sequential execution does not use Metashape Network Processing;
-                        # omitting network_path ensures pipeline.py runs local discrete GPU selection.
+                        # omitting network_path/source_share ensures local execution stays isolated.
                         forward_kwargs.pop("network_path", None)
+                        forward_kwargs.pop("source_share", None)
                         eff_scratch_dir = self.scratch_dir
                     else:
                         # Never inject the coordinator's local drive path into remote cluster worker tasks
@@ -521,10 +636,10 @@ class ClusterSupervisor:
 
         net_client = Metashape.NetworkClient()
         first_job_extra = self.queue[0].extra_args if self.queue else {}
-        raw_host = str(first_job_extra.get("network_host", "127.0.0.1"))
-        default_port = int(first_job_extra.get("network_port", 5840))
-        net_host, net_port = split_host_port(raw_host, default_port)
-        display_endpoint = format_host_port(net_host, net_port)
+        raw_host = str(first_job_extra.get("network_host") or "127.0.0.1")
+        default_port = _sanitize_port(first_job_extra.get("network_port"), 5840)
+        display_endpoint = resolve_cluster_server_address(cli_server=raw_host, default_port=default_port)
+        net_host, net_port = split_host_port(display_endpoint, default_port)
 
         try:
             connect_network_client(net_client, net_host, int(net_port))
@@ -555,14 +670,19 @@ class ClusterSupervisor:
             batch_status_files: Dict[int, str] = {}
             completed_results: List[Dict[str, Any]] = []
 
+            any_centralized = any(
+                bool(j.extra_args.get("centralized")) or (j.extra_args.get("network_independent_workers") is False)
+                for j in self.queue
+            )
+            mode_label = "CENTRALIZED CONCURRENT" if any_centralized else "INDEPENDENT MODE (MODE 2)"
             print("=========================================================================")
-            print("  AUTOMETASHAPE: CONCURRENT MULTI-PROJECT CLUSTER DISPATCH (MODE 2)")
+            print(f"  AUTOMETASHAPE: CONCURRENT MULTI-PROJECT CLUSTER DISPATCH ({mode_label})")
             print(f"  Total Queued Projects: {len(self.queue)}")
-            print(f"  Coordinator Host     : {net_host}:{net_port}")
+            print(f"  Coordinator Host     : {display_endpoint}")
             print(f"  Headroom Threshold   : {self.min_headroom_gb:.1f} GB")
             print("=========================================================================", flush=True)
 
-            # Phase 1: Rapid Pre-flight & Monolithic Batch Dispatch
+            # Phase 1: Rapid Pre-flight & Batch Dispatch
             for job in self.queue:
                 has_headroom, free_gb = check_storage_headroom(job.output_dir, self.min_headroom_gb)
                 if not has_headroom:
@@ -583,18 +703,6 @@ class ClusterSupervisor:
                 try:
                     os.makedirs(job.output_dir, exist_ok=True)
                     psx_path = os.path.join(job.output_dir, f"{job.project_name}.psx")
-                    if not os.path.exists(psx_path) and hasattr(Metashape, "Document"):
-                        doc = Metashape.Document()
-                        try:
-                            doc.save(psx_path)
-                        finally:
-                            if hasattr(doc, "clear"):
-                                try:
-                                    doc.clear()
-                                except Exception:
-                                    pass
-                        if not os.path.isfile(psx_path):
-                            raise OSError(f"Pre-flight .psx materialization failed: '{psx_path}' not created")
 
                     # Never fall back to read-only images_dir UNC root for Metashape --root
                     net_path = job.extra_args.get("network_path") or extract_unc_root(job.output_dir) or ""
@@ -604,40 +712,101 @@ class ClusterSupervisor:
                     rel_psx = (
                         relpath_under(psx_path, net_path, case_insensitive=True) if net_path else None
                     ) or psx_path.replace("\\", "/")
-
-                    # Filter extra_args to only arguments supported by build_monolithic_runscript_task
-                    sig = inspect.signature(build_monolithic_runscript_task)
-                    forward_kwargs = {
-                        k: v for k, v in job.extra_args.items() if k in sig.parameters and k != "network_path"
-                    }
-                    if job.preset == "pro":
-                        forward_kwargs.setdefault("custom_faces", None)
-                        forward_kwargs.setdefault("texture_pages", None)
-                        forward_kwargs.setdefault("crop_method", None)
-                        forward_kwargs.setdefault("depth_filtering", None)
-
-                    net_task, _rel_script, status_file = build_monolithic_runscript_task(
-                        images_dir=job.images_dir,
-                        output_dir=job.output_dir,
-                        project_name=job.project_name,
-                        preset=job.preset,
-                        network_path=net_path,
-                        **forward_kwargs,
-                    )
-
                     rel_out_dir = (
                         relpath_under(job.output_dir, net_path, case_insensitive=True) if net_path else None
                     ) or job.output_dir.replace("\\", "/")
-                    batch_id, was_attached = safe_create_cluster_batch(
-                        net_client,
-                        rel_psx,
-                        [net_task],
-                        worker_limit=1,
-                        force_fresh=bool(job.extra_args.get("force_fresh", False)),
-                        shared_root=net_path or "",
-                        ticket_project_name=job.project_name,
-                        ticket_rel_output_dir=rel_out_dir,
+
+                    is_centralized = bool(job.extra_args.get("centralized")) or (
+                        job.extra_args.get("network_independent_workers") is False
                     )
+                    if is_centralized:
+                        forward_kwargs = _build_dispatch_forward_kwargs(
+                            job,
+                            build_centralized_cluster_batch_tasks,
+                            excluded_keys={
+                                "chunk",
+                                "images_dir",
+                                "output_dir",
+                                "project_name",
+                                "rel_psx",
+                                "network_path",
+                                "metashape_mod",
+                            },
+                            map_local_scratch=False,
+                        )
+                        net_tasks, _stages, status_file = materialize_and_build_centralized_batch_tasks(
+                            psx_path=psx_path,
+                            images_dir=job.images_dir,
+                            output_dir=job.output_dir,
+                            project_name=job.project_name,
+                            rel_psx=rel_psx,
+                            network_path=net_path,
+                            preset=job.preset,
+                            metashape_mod=Metashape,
+                            **forward_kwargs,
+                        )
+                        raw_lim = job.extra_args.get("worker_limit")
+                        eff_lim = (
+                            int(raw_lim)
+                            if (isinstance(raw_lim, int) and not isinstance(raw_lim, bool) and raw_lim > 0)
+                            else None
+                        )
+                        raw_prio = job.extra_args.get("priority")
+                        batch_id, was_attached = safe_create_cluster_batch(
+                            net_client,
+                            rel_psx,
+                            net_tasks,
+                            worker_limit=eff_lim,
+                            force_fresh=bool(job.extra_args.get("force_fresh", False)),
+                            priority=raw_prio,
+                            shared_root=net_path or "",
+                            ticket_project_name=job.project_name,
+                            ticket_rel_output_dir=rel_out_dir,
+                            allow_hidden_ticket=False,
+                        )
+                        dispatch_desc = (
+                            f"centralized, {len(net_tasks)} tasks, worker_limit={eff_lim or 'ALL'}"
+                        )
+                    else:
+                        if not os.path.exists(psx_path) and hasattr(Metashape, "Document"):
+                            doc = Metashape.Document()
+                            try:
+                                doc.save(psx_path)
+                            finally:
+                                if hasattr(doc, "clear"):
+                                    try:
+                                        doc.clear()
+                                    except Exception:
+                                        pass
+                            if not os.path.isfile(psx_path):
+                                raise OSError(f"Pre-flight .psx materialization failed: '{psx_path}' not created")
+
+                        forward_kwargs = _build_dispatch_forward_kwargs(
+                            job,
+                            build_monolithic_runscript_task,
+                            excluded_keys={"network_path"},
+                            map_local_scratch=True,
+                        )
+                        net_task, _rel_script, status_file = build_monolithic_runscript_task(
+                            images_dir=job.images_dir,
+                            output_dir=job.output_dir,
+                            project_name=job.project_name,
+                            preset=job.preset,
+                            network_path=net_path,
+                            **forward_kwargs,
+                        )
+                        batch_id, was_attached = safe_create_cluster_batch(
+                            net_client,
+                            rel_psx,
+                            [net_task],
+                            worker_limit=1,
+                            force_fresh=bool(job.extra_args.get("force_fresh", False)),
+                            shared_root=net_path or "",
+                            ticket_project_name=job.project_name,
+                            ticket_rel_output_dir=rel_out_dir,
+                        )
+                        dispatch_desc = "worker_limit=1"
+
                     job.status = "RUNNING"
                     active_batches[batch_id] = job
                     if not was_attached:
@@ -645,7 +814,8 @@ class ClusterSupervisor:
                     batch_status_files[batch_id] = status_file
                     attach_str = "attached to existing" if was_attached else "created new"
                     print(
-                        f"  [Dispatched] Project '{job.project_name}' -> Batch #{batch_id} ({attach_str}, worker_limit=1)",
+                        f"  [Dispatched] Project '{job.project_name}' -> Batch #{batch_id} "
+                        f"({attach_str}, {dispatch_desc})",
                         flush=True,
                     )
                 except Exception as exc:
@@ -873,7 +1043,11 @@ def discover_dataset_projects(
             )
         ]
 
+    from autometashape.cluster.staging import _is_contained_dir, _norm_resolved_path, _safe_norm_realpath
+
     jobs: List[QueueJob] = []
+    scan_root_real = _safe_norm_realpath(scan_dir)
+    visited_real: set[str] = {scan_root_real}
     excluded_names = {
         "model",
         "models",
@@ -898,21 +1072,30 @@ def discover_dataset_projects(
                 raise ValueError(f"Failed to list scan directory '{current_dir}': {exc}") from exc
             return
 
+        cur_dir_real = _safe_norm_realpath(current_dir)
         for entry in entries:
             full_p = os.path.join(current_dir, entry)
-            if not os.path.isdir(full_p) or entry.startswith((".", "$")):
+            if not os.path.isdir(full_p) or entry.startswith((".", "$")) or os.path.islink(full_p):
                 continue
             entry_l = entry.lower()
             if entry_l.endswith(".files"):
                 continue
+            try:
+                real_p = _norm_resolved_path(os.path.realpath(full_p))
+            except OSError:
+                continue
+            expected_p = _norm_resolved_path(os.path.join(cur_dir_real, entry))
+            if real_p != expected_p or not _is_contained_dir(scan_root_real, real_p) or real_p in visited_real:
+                continue
             if not include_all_folders and (entry_l in excluded_names or entry_l.startswith(excluded_prefixes)):
-                if _dir_contains_images(full_p):
+                if _dir_contains_images(full_p, visited_real=visited_real):
                     print(
                         f"  [Supervisor Notice] Skipped folder '{entry}' matching default exclusion pattern "
                         "(pass include_all_folders=True to include).",
                         flush=True,
                     )
                 continue
+            visited_real.add(real_p)
 
             if _dir_has_direct_images(full_p):
                 rel_p = os.path.relpath(full_p, scan_dir)
@@ -929,7 +1112,7 @@ def discover_dataset_projects(
                 )
             elif discovery_depth == 0 or depth < discovery_depth:
                 _scan_dir(full_p, depth + 1)
-            elif _dir_contains_images(full_p):
+            elif _dir_contains_images(full_p, visited_real=visited_real - {real_p}):
                 rel_p = os.path.relpath(full_p, scan_dir)
                 out_dir = os.path.join(output_root, rel_p) if output_root else os.path.join(full_p, entry)
                 jobs.append(
@@ -1085,6 +1268,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Shared network root directory (UNC path, e.g. \\\\SERVER\\SharedMetashape)",
     )
     parser.add_argument(
+        "--centralized",
+        action="store_true",
+        default=False,
+        help=(
+            "Dispatch multi-worker subdivided centralized cluster batches (enables --network-enable, "
+            "disables --network-independent-workers, and dispatches all queued projects concurrently "
+            "unless --sequential is specified)"
+        ),
+    )
+    parser.add_argument(
         "--no-reexec",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -1126,14 +1319,18 @@ def main() -> int:
         )
         return 1
 
+    if args.centralized:
+        args.network_enable = True
+        args.network_independent_workers = False
+
     # Determine concurrency mode:
     # 1. Explicit --concurrent / --parallel-dispatch -> True
     # 2. Explicit --no-concurrent / --sequential -> False
-    # 3. Default: True when --network-enable and --network-independent-workers (default: True) are active
+    # 3. Default: True when --centralized or (--network-enable and --network-independent-workers)
     is_concurrent = False
     if args.concurrent is not None:
         is_concurrent = args.concurrent
-    elif args.network_enable and args.network_independent_workers:
+    elif args.centralized or (args.network_enable and args.network_independent_workers):
         is_concurrent = True
 
     supervisor = ClusterSupervisor(
@@ -1142,26 +1339,31 @@ def main() -> int:
         concurrent=is_concurrent,
     )
 
-    expected_set = set(args.expect) if args.expect else {"obj", "ortho"}
-    extra_args: Dict[str, Any] = {
-        "ortho_resolution": args.ortho_resolution,
-        "build_point_cloud": args.build_point_cloud or ("point_cloud" in expected_set),
-        "build_orthomosaic": "ortho" in expected_set,
-        "export_obj": "obj" in expected_set,
-        "export_ortho": "ortho" in expected_set,
-        "export_glb": "glb" in expected_set,
-        "export_dem": "dem" in expected_set,
-        "build_dem": "dem" in expected_set,
-        "export_point_cloud": "point_cloud" in expected_set,
-        "export_report": "report" in expected_set,
-    }
+    def _build_asset_extra_args(
+        expected_list: Optional[List[str]],
+        extra_overrides: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "ortho_resolution": args.ortho_resolution,
+            **_build_asset_export_defaults(
+                expected_list,
+                extra_args=extra_overrides,
+                base_build_point_cloud=args.build_point_cloud,
+            ),
+        }
+
+    net_extra: Dict[str, Any] = {}
     if args.network_enable:
-        extra_args["network_enable"] = True
-        extra_args["network_host"] = args.network_host
-        extra_args["network_port"] = args.network_port
-        extra_args["network_independent_workers"] = args.network_independent_workers
+        net_extra["network_enable"] = True
+        net_extra["network_host"] = args.network_host
+        net_extra["network_port"] = args.network_port
+        net_extra["network_independent_workers"] = args.network_independent_workers
+        if args.centralized:
+            net_extra["centralized"] = True
         if args.network_path:
-            extra_args["network_path"] = args.network_path
+            net_extra["network_path"] = args.network_path
+
+    extra_args: Dict[str, Any] = {**_build_asset_extra_args(args.expect), **net_extra}
 
     if args.source_share:
         target_result = args.result_share or args.output_root
@@ -1232,15 +1434,38 @@ def main() -> int:
                     file=sys.stderr,
                 )
                 return 1
-            merged_extra = dict(extra_args)
-            if isinstance(item.get("extra_args"), dict):
-                merged_extra.update(item["extra_args"])
+            item_extra_raw = item.get("extra_args") if isinstance(item.get("extra_args"), dict) else {}
+            cleaned_item_extra = {k: v for k, v in item_extra_raw.items() if not (k in _ASSET_BOOL_KEYS and v is None)}
+            raw_item_expected = item.get("expected_assets")
+            if "expected_assets" in item and isinstance(raw_item_expected, (list, tuple, set)):
+                item_expected: Optional[List[str]] = list(raw_item_expected)
+            elif args.expect is not None:
+                item_expected = list(args.expect)
+            elif any(
+                cleaned_item_extra.get(k) is not None
+                for k in (
+                    "export_obj",
+                    "export_glb",
+                    "export_dem",
+                    "export_ortho",
+                    "export_point_cloud",
+                    "export_report",
+                )
+            ):
+                item_expected = _derive_default_expected_assets(cleaned_item_extra)
+            else:
+                item_expected = None
+            merged_extra = {
+                **_build_asset_extra_args(item_expected, extra_overrides=cleaned_item_extra),
+                **net_extra,
+                **cleaned_item_extra,
+            }
             supervisor.add_job(
                 images_dir=item["images_dir"],
                 output_dir=item.get("output_dir"),
                 project_name=item.get("project_name"),
-                preset=item.get("preset", "pro"),
-                expected_assets=item.get("expected_assets"),
+                preset=item.get("preset") or args.preset,
+                expected_assets=item_expected,
                 extra_args=merged_extra,
             )
 

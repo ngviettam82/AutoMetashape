@@ -1,0 +1,509 @@
+# Copyright (c) 2026, AutoMetashape Contributors.
+# All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Worker-side stage runners for centralized multi-worker cluster batches.
+
+Executes pre-alignment ingest/hygiene, post-alignment tie-graph hygiene / Open3D ICP bridging /
+USGS 4-pass gradual selection / auto-crop, and final sidecar completion inside Metashape Worker
+``RunScript`` tasks while preserving 100% parity with monolithic independent execution.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from typing import Any
+
+from autometashape.cluster.dual_share import is_unc_path, normalize_share_path
+from autometashape.cluster.hardware import compute_discrete_gpu_mask
+from autometashape.cluster.staging import reconcile_staged_psx_chunk_id
+from autometashape.core.alignment_hygiene import (
+    classify_and_quarantine_islands,
+    find_unaligned_overlapping_groups,
+    normalize_flight_takeoff_z0,
+    optimize_cameras_no_k4,
+    sanitize_camera_gps,
+    zero_unstable_lens_params,
+)
+from autometashape.core.filtering import (
+    auto_crop_camera_gps_square,
+    auto_crop_to_main_structure,
+    filter_image_quality,
+    filter_tie_points,
+)
+from autometashape.core.icp_bridge import bridge_disconnected_islands
+from autometashape.core.telemetry import discover_image_subfolder_groups
+from autometashape.ipc.protocol import IPC_COMPLETE, emit_ipc_event, emit_ipc_stage, set_active_status_file
+
+try:
+    import Metashape
+except ImportError:
+    Metashape = None
+
+
+def _is_rel_posix_subpath(rel_path: str) -> bool:
+    """Return True if ``rel_path`` is a safe relative POSIX path (never UNC, rooted, or drive-qualified)."""
+    val = (rel_path or "").strip().replace("\\", "/")
+    if not val or val.startswith("/") or (len(val) >= 2 and val[1] == ":"):
+        return False
+    return ".." not in val.split("/")
+
+
+def _get_worker_network_root(network_path: str = "") -> str:
+    """Resolve the active worker's cluster shared storage root."""
+    if Metashape is not None:
+        app = getattr(Metashape, "app", None)
+        settings = getattr(app, "settings", None) if app is not None else None
+        raw_np = getattr(settings, "network_path", "") if settings is not None else ""
+        if isinstance(raw_np, str) and raw_np.strip():
+            return os.path.normpath(raw_np.strip())
+    if network_path and network_path.strip():
+        return os.path.normpath(network_path.strip())
+    return ""
+
+
+def _resolve_under_worker_root(rel_path: str, fallback_abs: str, worker_root: str) -> str:
+    """Resolve a cluster-relative path against ``worker_root`` with fallback to ``fallback_abs``."""
+    if worker_root and _is_rel_posix_subpath(rel_path):
+        parts = [p for p in rel_path.strip().replace("\\", "/").split("/") if p]
+        return os.path.normpath(os.path.join(worker_root, *parts))
+    if fallback_abs and fallback_abs.strip():
+        return os.path.normpath(fallback_abs.strip())
+    return ""
+
+
+def _resolve_shared_images_dir(
+    images_dir: str,
+    rel_images: str = "",
+    network_path: str = "",
+    source_rel: str = "",
+) -> str:
+    """Resolve raw image folder on shared network storage so every centralized worker reads valid paths.
+
+    Centralized mode shares a single ``.psx`` across all workers, so worker-local drives
+    (e.g. ``D:\\LocalRaw`` from ``AUTOMETASHAPE_SOURCE_ROOT``) must never be substituted for
+    shared image paths.
+    """
+    worker_root = _get_worker_network_root(network_path)
+    if worker_root and _is_rel_posix_subpath(rel_images):
+        cand_net = os.path.normpath(os.path.join(worker_root, *rel_images.strip("/").split("/")))
+        if os.path.isdir(cand_net):
+            return cand_net
+
+    if images_dir and images_dir.strip():
+        cand_abs = os.path.normpath(images_dir.strip())
+        if os.path.isdir(cand_abs):
+            return cand_abs
+
+    env_src_root = (os.environ.get("AUTOMETASHAPE_SOURCE_ROOT") or "").strip()
+    if env_src_root and is_unc_path(env_src_root) and _is_rel_posix_subpath(source_rel):
+        cand_src = os.path.normpath(
+            os.path.join(normalize_share_path(env_src_root), *source_rel.strip("/").split("/"))
+        )
+        if os.path.isdir(cand_src):
+            return cand_src
+
+    raise FileNotFoundError(
+        f"Centralized worker cannot access shared image directory (images_dir={images_dir!r}, "
+        f"rel_images={rel_images!r}, worker_root={worker_root!r})."
+    )
+
+
+def _select_chunk_by_key(doc: Any, target_chunk_key: int = 0) -> Any:
+    """Select the live chunk matching ``target_chunk_key``, falling back safely."""
+    chunks = list(getattr(doc, "chunks", None) or [])
+    for ch in chunks:
+        if getattr(ch, "key", None) == target_chunk_key:
+            doc.chunk = ch
+            return ch
+    if getattr(doc, "chunk", None) is not None:
+        return doc.chunk
+    if chunks:
+        doc.chunk = chunks[0]
+        return chunks[0]
+    return doc.addChunk()
+
+
+def _resolve_centralized_psx_and_doc(
+    rel_psx: str = "",
+    network_path: str = "",
+    target_chunk_key: int = 0,
+) -> tuple[Any, Any, str]:
+    """Resolve the active Metashape Document, target chunk, and physical ``.psx`` path."""
+    if Metashape is None:
+        raise RuntimeError("Metashape Python module is unavailable inside centralized stage runner.")
+
+    app = getattr(Metashape, "app", None)
+    doc = getattr(app, "document", None) if app is not None else None
+    worker_root = _get_worker_network_root(network_path)
+    psx_abs = ""
+    raw_doc_path = getattr(doc, "path", "") if doc is not None else ""
+    if isinstance(raw_doc_path, str) and raw_doc_path.strip():
+        psx_abs = os.path.normpath(raw_doc_path.strip())
+    elif rel_psx:
+        psx_abs = _resolve_under_worker_root(rel_psx, rel_psx, worker_root)
+
+    if doc is None:
+        doc = Metashape.Document()
+    if (not isinstance(raw_doc_path, str) or not raw_doc_path.strip()) and psx_abs and os.path.isfile(psx_abs):
+        try:
+            doc.open(psx_abs, read_only=False, ignore_lock=True)
+        except TypeError:
+            doc.open(psx_abs)
+
+    try:
+        doc.read_only = False
+    except Exception:
+        pass
+
+    chunk = _select_chunk_by_key(doc, target_chunk_key)
+    return doc, chunk, psx_abs
+
+
+def _save_doc_clean(doc: Any, psx_abs: str = "") -> None:
+    """Persist centralized document changes to disk for downstream cluster workers."""
+    try:
+        doc.read_only = False
+    except Exception:
+        pass
+    doc_path = getattr(doc, "path", "")
+    if isinstance(doc_path, str) and doc_path.strip():
+        doc.save()
+    elif psx_abs:
+        doc.save(psx_abs)
+    else:
+        doc.save()
+
+
+def _ensure_worker_discrete_gpu() -> None:
+    """Self-heal poisoned GPU bitmasks (0 or 0xFFFFFFFF) before worker GPU/ICP tasks."""
+    if Metashape is None or not hasattr(Metashape, "app"):
+        return
+    if (os.environ.get("AUTOMETASHAPE_EXPLICIT_GPU_MASK") or "").strip():
+        return
+    if not hasattr(Metashape.app, "enumGPUDevices"):
+        return
+    gpus = list(Metashape.app.enumGPUDevices() or [])
+    discrete_mask, _selected = compute_discrete_gpu_mask(gpus)
+    if discrete_mask > 0:
+        cur_mask = getattr(Metashape.app, "gpu_mask", None)
+        if cur_mask in (0, 0xFFFFFFFF, -1, None):
+            try:
+                Metashape.app.gpu_mask = discrete_mask
+            except Exception:
+                pass
+
+
+def _reconcile_chunk_key_inplace(
+    doc: Any,
+    chunk: Any,
+    psx_abs: str,
+    target_chunk_key: int,
+) -> Any:
+    """Re-index single ICP-merged chunk back to ``target_chunk_key`` so native tasks target it cleanly."""
+    cur_key = getattr(chunk, "key", None)
+    if cur_key is None or cur_key == target_chunk_key:
+        return chunk
+    if not psx_abs or not str(psx_abs).strip():
+        return chunk
+    chunks = list(getattr(doc, "chunks", None) or [])
+    if len(chunks) != 1:
+        return chunk
+
+    _save_doc_clean(doc, psx_abs)
+    if hasattr(doc, "clear"):
+        try:
+            doc.clear()
+        except Exception:
+            pass
+
+    reconcile_staged_psx_chunk_id(
+        local_stage_dir=os.path.dirname(psx_abs),
+        target_network_dir="",
+        project_name=os.path.splitext(os.path.basename(psx_abs))[0],
+        target_chunk_id=str(target_chunk_key),
+    )
+
+    try:
+        doc.open(psx_abs, read_only=False, ignore_lock=True)
+    except TypeError:
+        doc.open(psx_abs)
+    try:
+        doc.read_only = False
+    except Exception:
+        pass
+    return _select_chunk_by_key(doc, target_chunk_key)
+
+
+def _resolve_status_path(status_file: str, rel_status: str, network_path: str, psx_abs: str) -> str:
+    """Resolve active ``_autometashape_status.json`` path on shared storage."""
+    worker_root = _get_worker_network_root(network_path)
+    resolved = _resolve_under_worker_root(rel_status, status_file, worker_root)
+    if resolved:
+        return resolved
+    if psx_abs:
+        return os.path.join(os.path.dirname(psx_abs), "_autometashape_status.json")
+    return ""
+
+
+def run_centralized_ingest_stage(
+    images_dir: str,
+    rel_images: str = "",
+    rel_psx: str = "",
+    output_dir: str = "",
+    rel_output: str = "",
+    network_path: str = "",
+    status_file: str = "",
+    rel_status: str = "",
+    target_chunk_key: int = 0,
+    exclude_folders: str = "",
+    min_quality: float = 0.5,
+    disable_quality_filter: bool = False,
+    rolling_shutter: bool = True,
+    rolling_shutter_explicit: bool = False,
+    alignment_hygiene: bool = True,
+    source_rel: str = "",
+    **_extra: Any,
+) -> dict[str, Any]:
+    """Centralized Stage 0: ingest, deduplicate, quality-filter, and hygiene-normalize on shared storage."""
+    from autometashape.core.pipeline import _apply_rolling_shutter_to_chunk, _set_chunk_meta
+
+    doc, chunk, psx_abs = _resolve_centralized_psx_and_doc(rel_psx, network_path, target_chunk_key)
+    worker_root = _get_worker_network_root(network_path)
+    eff_output_dir = _resolve_under_worker_root(rel_output, output_dir, worker_root)
+    eff_images_dir = _resolve_shared_images_dir(
+        images_dir=images_dir,
+        rel_images=rel_images,
+        network_path=network_path,
+        source_rel=source_rel,
+    )
+    eff_status = _resolve_status_path(status_file, rel_status, network_path, psx_abs)
+    if eff_status:
+        set_active_status_file(eff_status)
+    try:
+        emit_ipc_stage("ingest", f"Ingesting shared survey photos: {eff_images_dir}", progress=5.0)
+        groups = (
+            discover_image_subfolder_groups(
+                eff_images_dir,
+                output_dir=eff_output_dir or None,
+                exclude_folders=exclude_folders,
+            )
+            if exclude_folders
+            else discover_image_subfolder_groups(
+                eff_images_dir,
+                output_dir=eff_output_dir or None,
+            )
+        )
+        all_imgs = sorted(img for imgs in groups.values() for img in imgs)
+        if not all_imgs:
+            raise ValueError(f"No supported survey images found under: {eff_images_dir}")
+
+        existing_cams = list(getattr(chunk, "cameras", None) or [])
+        if existing_cams and not any(getattr(c, "transform", None) for c in existing_cams):
+            chunk.remove(existing_cams)
+
+        if not getattr(chunk, "cameras", None):
+            chunk.addPhotos(all_imgs)
+
+        if not disable_quality_filter and float(min_quality or 0.0) > 0.0:
+            filter_image_quality(chunk, min_quality=float(min_quality))
+
+        _apply_rolling_shutter_to_chunk(
+            chunk,
+            bool(rolling_shutter),
+            explicit_override=bool(rolling_shutter_explicit),
+            chunk_label=getattr(chunk, "label", ""),
+        )
+
+        anchor_z0 = None
+        if alignment_hygiene:
+            sanitize_camera_gps(chunk)
+            z0_res = normalize_flight_takeoff_z0(chunk)
+            raw_z0 = z0_res.get("anchor_z0") if isinstance(z0_res, dict) else None
+            if raw_z0 is not None and math.isfinite(float(raw_z0)):
+                anchor_z0 = float(raw_z0)
+                _set_chunk_meta(chunk, "_autometashape_takeoff_anchor_z0", f"{anchor_z0:.6f}")
+
+        _set_chunk_meta(chunk, "_autometashape_alignment_finalized", "0")
+        _save_doc_clean(doc, psx_abs)
+        return {
+            "photos": len(all_imgs),
+            "cameras": len(getattr(chunk, "cameras", None) or []),
+            "anchor_z0": anchor_z0,
+        }
+    finally:
+        set_active_status_file(None)
+
+
+def run_centralized_post_align_stage(
+    images_dir: str = "",
+    rel_images: str = "",
+    rel_psx: str = "",
+    output_dir: str = "",
+    rel_output: str = "",
+    network_path: str = "",
+    status_file: str = "",
+    rel_status: str = "",
+    target_chunk_key: int = 0,
+    align_downscale: int = 1,
+    keypoint_limit: int = 50000,
+    keypoint_limit_per_mpx: int = 2000,
+    tiepoint_limit: int = 40000,
+    filter_stationary_points: bool = True,
+    guided_matching: bool = True,
+    adaptive_fitting: bool = False,
+    rolling_shutter: bool = True,
+    rolling_shutter_explicit: bool = False,
+    alignment_hygiene: bool = True,
+    icp_bridge: bool = True,
+    filter_tiepoints: bool = True,
+    crop_method: str = "gps-square",
+    crop_padding: float = 0.05,
+    source_rel: str = "",
+    **_extra: Any,
+) -> dict[str, Any]:
+    """Centralized post-alignment Stage 3/4: quarantine, Open3D ICP bridge, gradual selection, and crop."""
+    from autometashape.core.pipeline import _apply_rolling_shutter_to_chunk, _get_chunk_meta, _set_chunk_meta
+
+    _ensure_worker_discrete_gpu()
+    doc, chunk, psx_abs = _resolve_centralized_psx_and_doc(rel_psx, network_path, target_chunk_key)
+    worker_root = _get_worker_network_root(network_path)
+    eff_output_dir = _resolve_under_worker_root(rel_output, output_dir, worker_root)
+    eff_status = _resolve_status_path(status_file, rel_status, network_path, psx_abs)
+    if eff_status:
+        set_active_status_file(eff_status)
+    try:
+        emit_ipc_stage("align", "Post-Alignment Hygiene, ICP Bridge, Gradual Selection & Auto-Crop", progress=25.0)
+        cams = list(getattr(chunk, "cameras", None) or [])
+        aligned_count = sum(1 for c in cams if getattr(c, "transform", None) and getattr(c, "enabled", True))
+        enabled_count = sum(1 for c in cams if getattr(c, "enabled", True))
+        if aligned_count < 2:
+            raise RuntimeError(
+                f"Camera alignment failed: only {aligned_count}/{enabled_count} active cameras aligned (< 2 required)."
+            )
+
+        _apply_rolling_shutter_to_chunk(
+            chunk,
+            bool(rolling_shutter),
+            explicit_override=bool(rolling_shutter_explicit),
+            chunk_label=getattr(chunk, "label", ""),
+        )
+        if not adaptive_fitting:
+            zero_unstable_lens_params(chunk)
+
+        raw_z0 = _get_chunk_meta(chunk, "_autometashape_takeoff_anchor_z0")
+        anchor_z0: float | None = None
+        if raw_z0:
+            try:
+                parsed_z0 = float(raw_z0)
+                if math.isfinite(parsed_z0):
+                    anchor_z0 = parsed_z0
+            except (TypeError, ValueError):
+                anchor_z0 = None
+
+        if alignment_hygiene:
+            audit_res = classify_and_quarantine_islands(chunk)
+            unaligned_groups = (
+                find_unaligned_overlapping_groups(
+                    chunk,
+                    main_keys=set(audit_res.get("main_island") or []),
+                    excluded_keys=set(audit_res.get("quarantined_keys") or []),
+                )
+                if icp_bridge
+                else []
+            )
+            if icp_bridge and (audit_res.get("bridge_candidates") or unaligned_groups):
+                eff_images_dir = images_dir
+                try:
+                    eff_images_dir = _resolve_shared_images_dir(
+                        images_dir=images_dir,
+                        rel_images=rel_images,
+                        network_path=network_path,
+                        source_rel=source_rel,
+                    )
+                except Exception:
+                    pass
+                chunk, icp_stats = bridge_disconnected_islands(
+                    doc=doc,
+                    chunk=chunk,
+                    audit_result=audit_res,
+                    unaligned_groups=unaligned_groups,
+                    anchor_z0=anchor_z0,
+                    network_path=worker_root or network_path,
+                    images_dir=eff_images_dir,
+                    output_dir=eff_output_dir or output_dir,
+                    psx_out=psx_abs,
+                    align_downscale=int(align_downscale),
+                    rolling_shutter=bool(rolling_shutter),
+                    filter_stationary_points=bool(filter_stationary_points),
+                    guided_matching=bool(guided_matching),
+                    keypoint_limit=int(keypoint_limit),
+                    keypoint_limit_per_mpx=int(keypoint_limit_per_mpx),
+                    tiepoint_limit=int(tiepoint_limit),
+                    run_gradual_selection=bool(filter_tiepoints),
+                    adaptive_fitting=bool(adaptive_fitting),
+                )
+                if filter_tiepoints and (
+                    not (icp_stats or {}).get("triggered") or (icp_stats or {}).get("runtime_missing")
+                ):
+                    filter_tie_points(chunk, adaptive_fitting=bool(adaptive_fitting))
+            else:
+                quarantined_unbridged = 0
+                if (not icp_bridge) and audit_res.get("bridge_candidates"):
+                    by_key = {c.key: c for c in chunk.cameras}
+                    for comp in audit_res["bridge_candidates"]:
+                        for k in comp:
+                            cam = by_key.get(k)
+                            if cam is not None:
+                                cam.transform = None
+                                cam.enabled = False
+                                if getattr(cam, "reference", None) is not None:
+                                    cam.reference.enabled = False
+                                quarantined_unbridged += 1
+                if filter_tiepoints:
+                    filter_tie_points(chunk, adaptive_fitting=bool(adaptive_fitting))
+                elif quarantined_unbridged > 0:
+                    optimize_cameras_no_k4(chunk, tiepoint_covariance=True)
+        elif filter_tiepoints:
+            filter_tie_points(chunk, adaptive_fitting=bool(adaptive_fitting))
+
+        _set_chunk_meta(chunk, "_autometashape_alignment_finalized", "1")
+        if _get_chunk_meta(chunk, "_autometashape_icp_merged_bounds") != "1":
+            eff_pad = 0.05 if crop_padding is None else float(crop_padding)
+            if crop_method == "gps-square":
+                auto_crop_camera_gps_square(chunk, padding=eff_pad)
+            elif crop_method == "structure":
+                auto_crop_to_main_structure(chunk, padding=eff_pad)
+
+        _save_doc_clean(doc, psx_abs)
+        chunk = _reconcile_chunk_key_inplace(doc, chunk, psx_abs, target_chunk_key)
+        return {
+            "aligned": sum(
+                1 for c in (getattr(chunk, "cameras", None) or []) if getattr(c, "transform", None) and c.enabled
+            ),
+            "chunk_key": getattr(chunk, "key", target_chunk_key),
+        }
+    finally:
+        set_active_status_file(None)
+
+
+def run_centralized_finalize_stage(
+    status_file: str = "",
+    rel_status: str = "",
+    network_path: str = "",
+    rel_psx: str = "",
+    **_extra: Any,
+) -> dict[str, Any]:
+    """Centralized terminal RunScript stage: finalize ``_autometashape_status.json`` telemetry."""
+    worker_root = _get_worker_network_root(network_path)
+    fallback_psx = _resolve_under_worker_root(rel_psx, "", worker_root) if rel_psx else ""
+    eff_status = _resolve_status_path(status_file, rel_status, network_path, fallback_psx)
+    if eff_status:
+        set_active_status_file(eff_status)
+    try:
+        emit_ipc_event(IPC_COMPLETE)
+        return {"status": "completed", "status_file": eff_status}
+    finally:
+        set_active_status_file(None)

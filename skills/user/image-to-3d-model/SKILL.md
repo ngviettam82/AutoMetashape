@@ -212,7 +212,7 @@ To submit a reconstruction directly to an active Metashape cluster from the reco
     --preset pro --ortho-resolution 0.05 `
     --network-enable --network-host <SERVER_IP> --network-port 5840 --network-path "\\SERVER\ResultSSD"
 ```
-For production multi-project cluster batches, prefer canonical `scripts/submit_cluster_batch.py` or `scripts/cluster_supervisor.py` (see [cluster-fleet-operations](../cluster-fleet-operations/SKILL.md)).
+For production fire-and-forget multi-project cluster queues—either **Independent Concurrent (`worker_limit=1`)** or **Centralized Multi-Worker Concurrent (`--centralized`)**—prefer canonical `scripts/submit_cluster_batch.py` or `scripts/cluster_supervisor.py` (see [cluster-fleet-operations](../cluster-fleet-operations/SKILL.md)).
 
 ### 6. Web Studio Dynamic Telemetry Dashboard
 

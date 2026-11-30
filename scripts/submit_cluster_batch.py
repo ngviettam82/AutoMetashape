@@ -39,6 +39,9 @@ from autometashape.cluster.dual_share import (
     discover_dual_share_projects,
     extract_path_leaf_name,
     is_subpath,
+    is_unc_path,
+    map_source_to_result_dir,
+    normalize_share_path,
     relpath_under,
     resolve_result_network_root,
     validate_dual_share_topology,
@@ -46,8 +49,8 @@ from autometashape.cluster.dual_share import (
 from autometashape.cluster.hardware import (
     extract_unc_root,
     find_metashape_path,
-    format_host_port,
     get_primary_lan_ip,
+    resolve_cluster_server_address,
 )
 from autometashape.cluster.orchestrator import (
     _find_blocking_batch_id,
@@ -56,9 +59,11 @@ from autometashape.cluster.orchestrator import (
     _wait_for_batch_path_release,
     build_monolithic_runscript_task,
     clear_stale_project_lock,
+    materialize_and_build_centralized_batch_tasks,
     resolve_batch_canonical_path,
     safe_create_cluster_batch,
 )
+from autometashape.cluster.staging import _is_safe_real_subdir, _safe_norm_realpath
 from autometashape.core.telemetry import (
     SUPPORTED_IMAGE_EXTS,
     _is_ignored_survey_dir,
@@ -199,8 +204,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--worker-limit",
         type=int,
-        default=1,
-        help="Maximum concurrent workers assigned to this batch (default: 1 for monolithic batch)",
+        default=None,
+        help=(
+            "Maximum concurrent workers assigned to this batch "
+            "(default: 1 in independent mode, unlimited/all workers in --centralized mode)"
+        ),
+    )
+    parser.add_argument(
+        "--centralized",
+        action="store_true",
+        default=False,
+        help=(
+            "Submit a centralized multi-worker subdivided task batch (all cluster workers cooperate on "
+            "MatchPhotos, AlignCameras, BuildDepthMaps, BuildModel, BuildOrthomosaic; multiple queued projects "
+            "overlap automatically during single-node stages) instead of a single-worker monolithic RunScript batch"
+        ),
     )
     parser.add_argument(
         "--no-guided-matching",
@@ -254,13 +272,21 @@ def find_photos_in_directory(images_dir: str, exclude_folders: str = "") -> List
     if not os.path.isdir(images_dir):
         return photos
     excl_pats = [unicodedata.normalize("NFC", p).lower() for p in parse_exclude_folder_patterns(exclude_folders)]
+    root_real = _safe_norm_realpath(images_dir)
+    seen_real: set[str] = {root_real}
     for root, dirs, files in os.walk(images_dir):
-        dirs[:] = [
-            d
-            for d in dirs
-            if not _is_ignored_survey_dir(d)
-            and not any(p in unicodedata.normalize("NFC", d).lower() for p in excl_pats)
-        ]
+        cur_root_real = _safe_norm_realpath(root)
+        kept_dirs: List[str] = []
+        for d in sorted(dirs):
+            if _is_ignored_survey_dir(d):
+                continue
+            d_path = os.path.join(root, d)
+            if not _is_safe_real_subdir(cur_root_real, root_real, d, d_path, seen_real):
+                continue
+            if any(p in unicodedata.normalize("NFC", d).lower() for p in excl_pats):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
         for f in sorted(files):
             if _is_supported_image_file(f):
                 photos.append(os.path.normpath(os.path.join(root, f)))
@@ -269,20 +295,8 @@ def find_photos_in_directory(images_dir: str, exclude_folders: str = "") -> List
 
 def resolve_server_address(cli_server: str) -> str:
     """Dynamically determine server host and port without hardcoded IPs."""
-    if cli_server.strip():
-        host, port = _split_host_port(cli_server.strip(), 5840)
-        return format_host_port(host, port)
-
-    cfg = load_cluster_config(filename=DEFAULT_SERVER_CONFIG_FILENAME)
-    if cfg.get("host") and cfg.get("host") != "0.0.0.0":
-        host, port = _split_host_port(str(cfg["host"]), int(cfg.get("port", 5840) or 5840))
-        return format_host_port(host, port)
-
-    lan_ip = get_primary_lan_ip()
-    if lan_ip and lan_ip != "127.0.0.1":
-        return format_host_port(lan_ip, 5840)
-
-    return "127.0.0.1:5840"
+    cfg = None if cli_server and cli_server.strip() else load_cluster_config(filename=DEFAULT_SERVER_CONFIG_FILENAME)
+    return resolve_cluster_server_address(cli_server=cli_server, config=cfg, lan_ip_fn=get_primary_lan_ip)
 
 
 def resolve_shared_root(cli_root: str, target_path: str) -> str:
@@ -314,7 +328,7 @@ def submit_batch(
     resume: bool = False,
     no_local_scratch_staging: bool = False,
     preset: str = "pro",
-    worker_limit: int = 1,
+    worker_limit: Optional[int] = None,
     no_guided_matching: bool = False,
     ortho_resolution: float = 0.05,
     keypoint_limit: Optional[int] = None,
@@ -325,6 +339,9 @@ def submit_batch(
     force: bool = False,
     start_paused: bool = False,
     allow_hidden_ticket: bool = False,
+    source_share: str = "",
+    source_rel: str = "",
+    centralized: bool = False,
 ) -> int:
     """Create project, guarantee physical doc.save materialization, and submit cluster batch."""
     if Metashape is None:
@@ -341,6 +358,11 @@ def submit_batch(
     psx_path = os.path.join(norm_output, f"{proj_name}.psx")
     resolved_root = resolve_shared_root(shared_root, psx_path)
     resolved_server = resolve_server_address(server_host)
+    eff_worker_limit = (
+        (worker_limit if (worker_limit is not None and worker_limit > 0) else None)
+        if centralized
+        else (1 if worker_limit is None else worker_limit)
+    )
 
     print("=" * 72, flush=True)
     print("  AutoMetashape: Canonical Cluster Batch Submission", flush=True)
@@ -354,7 +376,12 @@ def submit_batch(
     print(f"  Ortho Resolution : {ortho_resolution:.4f} m/px", flush=True)
     print(f"  Priority Integer : {priority}", flush=True)
     print(f"  Resume Checkpoint: {resume}", flush=True)
-    print(f"  Direct Storage   : {no_local_scratch_staging}", flush=True)
+    if centralized:
+        wl_label = str(eff_worker_limit) if eff_worker_limit else "ALL"
+        print(f"  Execution Mode   : CENTRALIZED (Multi-Worker Subdivided, Worker Limit: {wl_label})", flush=True)
+        print("  Shared Storage   : Direct (centralized multi-worker mode)", flush=True)
+    else:
+        print(f"  Direct Storage   : {no_local_scratch_staging}", flush=True)
     print("=" * 72, flush=True)
 
     # Calculate cluster-relative path and connect BEFORE modifying psx_path on disk so
@@ -364,6 +391,17 @@ def submit_batch(
 
     print(f"\n[CONNECT] Connecting to server at {resolved_server}...", flush=True)
     server_ip, server_port = _split_host_port(resolved_server, 5840)
+    if (
+        centralized
+        and not is_unc_path(norm_images)
+        and server_ip not in ("127.0.0.1", "localhost", "::1")
+        and not is_subpath(norm_images, resolved_root)
+    ):
+        print(
+            f"  [WARNING] Remote --centralized workers require shared UNC or --root-relative raw image paths "
+            f"(--images='{norm_images}' is local to this coordinator).",
+            flush=True,
+        )
 
     from autometashape.cluster.hardware import connect_network_client, normalize_rpc_list_response
 
@@ -429,87 +467,142 @@ def submit_batch(
                 if blocker is None:
                     clear_stale_project_lock(resolved_root, rel_psx)
 
-        # -------------------------------------------------------------------------
-        # MANDATORY ARCHITECTURAL INVARIANT: PHYSICAL PROJECT MATERIALIZATION
-        # Always release .psx locks via doc.clear() before dispatching to workers.
-        # -------------------------------------------------------------------------
-        doc = Metashape.Document()
-        try:
-            if resume and os.path.isfile(psx_path):
-                print(f"\n[CHECKPOINT] Verifying existing project archive: {psx_path}...", flush=True)
-                try:
-                    doc.open(psx_path, read_only=True, ignore_lock=True)
-                except TypeError:
-                    doc.open(psx_path)
-                print(f"[OK] Checkpoint verified with {len(doc.chunks)} chunk(s).", flush=True)
-            else:
+        if centralized:
+            if not (resume and os.path.isfile(psx_path)):
                 print("\n[INGEST] Verifying raw survey images...", flush=True)
                 photos = find_photos_in_directory(norm_images, exclude_folders=exclude_folders)
                 if not photos:
                     raise ValueError(f"No supported image files found under: {norm_images}")
                 excl_note = f" (excluding folders: {exclude_folders})" if exclude_folders.strip() else ""
                 print(
-                    f"  Verified {len(photos)} photos in source folder{excl_note} (deferred ingest on worker).",
+                    f"  Verified {len(photos)} photos in source folder{excl_note} (worker Stage-0 ingest).",
                     flush=True,
                 )
-
                 clear_stale_project_lock(resolved_root, rel_psx)
 
-                chunk = doc.addChunk()
-                chunk.label = "Production_Reconstruction"
+            print("\n[DISPATCH] Constructing centralized multi-worker task chain...", flush=True)
+            cent_kwargs: dict[str, Any] = {
+                "psx_path": psx_path,
+                "images_dir": norm_images,
+                "output_dir": norm_output,
+                "project_name": proj_name,
+                "rel_psx": rel_psx,
+                "network_path": resolved_root,
+                "source_share": source_share.strip() if source_share else "",
+                "source_rel": source_rel.strip() if source_rel else "",
+                "resume": resume,
+                "preset": preset,
+                "guided_matching": not no_guided_matching,
+                "ortho_resolution": ortho_resolution,
+                "exclude_folders": exclude_folders.strip() if exclude_folders else "",
+                "metashape_mod": Metashape,
+            }
+            if keypoint_limit is not None:
+                cent_kwargs["keypoint_limit"] = keypoint_limit
+            if keypoint_limit_per_mpx is not None:
+                cent_kwargs["keypoint_limit_per_mpx"] = keypoint_limit_per_mpx
+            if tiepoint_limit is not None:
+                cent_kwargs["tiepoint_limit"] = tiepoint_limit
+            if build_point_cloud is not None:
+                cent_kwargs["build_point_cloud"] = build_point_cloud
 
-                # MANDATORY: Save minimal valid .psx stub to Result Share and verify existence BEFORE submission!
-                print(f"  [MATERIALIZE] Saving project stub to shared disk: {psx_path}...", flush=True)
-                doc.save(psx_path)
-                if not os.path.isfile(psx_path):
-                    raise IOError(
-                        f"[FATAL ERROR] Project file was not created on disk: {psx_path}. "
-                        "Aborting dispatch to protect workers from missing-file crashes."
-                    )
+            batch_tasks, _cent_stages, _cent_status = materialize_and_build_centralized_batch_tasks(**cent_kwargs)
+            if not batch_tasks:
                 print(
-                    f"  [OK] Physical .psx project archive materialized successfully ({os.path.getsize(psx_path)} bytes).",
+                    f"  [OK] Project '{proj_name}' checkpoint already satisfies all requested stages; "
+                    "nothing to submit.",
                     flush=True,
                 )
-        finally:
+                return 0
+            print(f"  Built centralized batch with {len(batch_tasks)} tasks.", flush=True)
+        else:
+            # ---------------------------------------------------------------------
+            # MANDATORY ARCHITECTURAL INVARIANT: PHYSICAL PROJECT MATERIALIZATION
+            # Always release .psx locks via doc.clear() before dispatching to workers.
+            # ---------------------------------------------------------------------
+            doc = Metashape.Document()
             try:
-                doc.clear()
-            except Exception:
-                pass
+                if resume and os.path.isfile(psx_path):
+                    print(f"\n[CHECKPOINT] Verifying existing project archive: {psx_path}...", flush=True)
+                    try:
+                        doc.open(psx_path, read_only=True, ignore_lock=True)
+                    except TypeError:
+                        doc.open(psx_path)
+                    print(f"[OK] Checkpoint verified with {len(doc.chunks)} chunk(s).", flush=True)
+                else:
+                    print("\n[INGEST] Verifying raw survey images...", flush=True)
+                    photos = find_photos_in_directory(norm_images, exclude_folders=exclude_folders)
+                    if not photos:
+                        raise ValueError(f"No supported image files found under: {norm_images}")
+                    excl_note = f" (excluding folders: {exclude_folders})" if exclude_folders.strip() else ""
+                    print(
+                        f"  Verified {len(photos)} photos in source folder{excl_note} (deferred ingest on worker).",
+                        flush=True,
+                    )
 
-        # -------------------------------------------------------------------------
-        # BUILD MONOLITHIC NETWORK TASK
-        # -------------------------------------------------------------------------
-        print("\n[DISPATCH] Constructing cluster network task...", flush=True)
-        task_kwargs: dict[str, Any] = {
-            "images_dir": norm_images,
-            "output_dir": norm_output,
-            "project_name": proj_name,
-            "preset": preset,
-            "resume": resume,
-            "guided_matching": not no_guided_matching,
-            "local_scratch": not no_local_scratch_staging,
-            "network_path": resolved_root,
-            "ortho_resolution": ortho_resolution,
-        }
-        if preset == "pro":
-            # Allow worker Pro telemetry profiling to compute adaptive faces/textures/filtering/crop
-            task_kwargs.setdefault("depth_filtering", None)
-            task_kwargs.setdefault("custom_faces", None)
-            task_kwargs.setdefault("texture_pages", None)
-            task_kwargs.setdefault("crop_method", None)
-        if keypoint_limit is not None:
-            task_kwargs["keypoint_limit"] = keypoint_limit
-        if keypoint_limit_per_mpx is not None:
-            task_kwargs["keypoint_limit_per_mpx"] = keypoint_limit_per_mpx
-        if tiepoint_limit is not None:
-            task_kwargs["tiepoint_limit"] = tiepoint_limit
-        if build_point_cloud is not None:
-            task_kwargs["build_point_cloud"] = build_point_cloud
-        if exclude_folders and exclude_folders.strip():
-            task_kwargs["exclude_folders"] = exclude_folders.strip()
+                    clear_stale_project_lock(resolved_root, rel_psx)
 
-        res_task = build_monolithic_runscript_task(**task_kwargs)
-        net_task = res_task[0] if isinstance(res_task, tuple) else res_task.toNetworkTask()
+                    chunk = doc.addChunk()
+                    chunk.label = "Production_Reconstruction"
+
+                    # MANDATORY: Save minimal valid .psx stub to Result Share and verify existence BEFORE submission!
+                    print(f"  [MATERIALIZE] Saving project stub to shared disk: {psx_path}...", flush=True)
+                    doc.save(psx_path)
+                    if not os.path.isfile(psx_path):
+                        raise IOError(
+                            f"[FATAL ERROR] Project file was not created on disk: {psx_path}. "
+                            "Aborting dispatch to protect workers from missing-file crashes."
+                        )
+                    print(
+                        f"  [OK] Physical .psx project archive materialized successfully "
+                        f"({os.path.getsize(psx_path)} bytes).",
+                        flush=True,
+                    )
+            finally:
+                try:
+                    doc.clear()
+                except Exception:
+                    pass
+
+            # ---------------------------------------------------------------------
+            # BUILD MONOLITHIC NETWORK TASK
+            # ---------------------------------------------------------------------
+            print("\n[DISPATCH] Constructing cluster network task...", flush=True)
+            task_kwargs: dict[str, Any] = {
+                "images_dir": norm_images,
+                "output_dir": norm_output,
+                "project_name": proj_name,
+                "preset": preset,
+                "resume": resume,
+                "guided_matching": not no_guided_matching,
+                "local_scratch": not no_local_scratch_staging,
+                "network_path": resolved_root,
+                "ortho_resolution": ortho_resolution,
+            }
+            if preset in ("pro", "building"):
+                # Allow worker Pro telemetry profiling to compute adaptive faces/textures/filtering/crop
+                task_kwargs.setdefault("depth_filtering", None)
+                task_kwargs.setdefault("custom_faces", None)
+                task_kwargs.setdefault("texture_pages", None)
+                task_kwargs.setdefault("crop_method", None)
+            if keypoint_limit is not None:
+                task_kwargs["keypoint_limit"] = keypoint_limit
+            if keypoint_limit_per_mpx is not None:
+                task_kwargs["keypoint_limit_per_mpx"] = keypoint_limit_per_mpx
+            if tiepoint_limit is not None:
+                task_kwargs["tiepoint_limit"] = tiepoint_limit
+            if build_point_cloud is not None:
+                task_kwargs["build_point_cloud"] = build_point_cloud
+            if exclude_folders and exclude_folders.strip():
+                task_kwargs["exclude_folders"] = exclude_folders.strip()
+            if source_share and source_share.strip():
+                task_kwargs["source_share"] = source_share.strip()
+            if source_rel and source_rel.strip():
+                task_kwargs["source_rel"] = source_rel.strip()
+
+            res_task = build_monolithic_runscript_task(**task_kwargs)
+            net_task = res_task[0] if isinstance(res_task, tuple) else res_task.toNetworkTask()
+            batch_tasks = [net_task]
 
         # Submit batch via idempotent safe_create_cluster_batch:
         # - Applies priority & worker_limit BEFORE unpausing (zero priority race)
@@ -518,15 +611,15 @@ def submit_batch(
         batch_id, attached_existing = safe_create_cluster_batch(
             net_client,
             rel_psx,
-            [net_task],
-            worker_limit=worker_limit,
+            batch_tasks,
+            worker_limit=eff_worker_limit,
             force_fresh=force,
             priority=priority,
             start_paused=start_paused,
             shared_root=resolved_root,
             ticket_project_name=proj_name,
             ticket_rel_output_dir=rel_output_dir,
-            allow_hidden_ticket=allow_hidden_ticket,
+            allow_hidden_ticket=allow_hidden_ticket and not centralized,
         )
         if attached_existing:
             print(f"  [OK] Attached to existing healthy Batch #{batch_id}", flush=True)
@@ -595,6 +688,66 @@ def main() -> int:
                 print(f"[WARNING] {warn}", flush=True)
 
             resolved_root = resolve_result_network_root(result_share, explicit_root=args.root)
+            if args.images:
+                norm_source_share = normalize_share_path(args.source_share)
+                norm_images = normalize_share_path(args.images)
+                if not is_subpath(norm_images, norm_source_share):
+                    print(
+                        f"[FATAL ERROR] --images ('{args.images}') is not inside --source-share ('{args.source_share}').",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 1
+                if not os.path.isdir(norm_images):
+                    print(
+                        f"[FATAL ERROR] Images directory does not exist: {norm_images}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 1
+                if args.output:
+                    effective_output = normalize_share_path(args.output)
+                    if not is_subpath(effective_output, resolved_root):
+                        print(
+                            f"[FATAL ERROR] --output ('{args.output}') must be inside the resolved "
+                            f"result cluster root ('{resolved_root}').",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        return 1
+                else:
+                    single_proj_name = args.project_name.strip() or extract_path_leaf_name(norm_images)
+                    effective_output = map_source_to_result_dir(
+                        source_project_dir=norm_images,
+                        source_share=norm_source_share,
+                        result_share=result_share,
+                        project_name=single_proj_name,
+                    )
+                batch_id = submit_batch(
+                    images_dir=norm_images,
+                    output_dir=effective_output,
+                    project_name=args.project_name,
+                    priority=args.priority,
+                    server_host=args.server,
+                    shared_root=resolved_root,
+                    resume=args.resume,
+                    no_local_scratch_staging=args.no_local_scratch_staging,
+                    preset=args.preset,
+                    worker_limit=args.worker_limit,
+                    no_guided_matching=args.no_guided_matching,
+                    ortho_resolution=args.ortho_resolution,
+                    keypoint_limit=args.keypoint_limit,
+                    keypoint_limit_per_mpx=args.keypoint_limit_per_mpx,
+                    tiepoint_limit=args.tiepoint_limit,
+                    build_point_cloud=args.build_point_cloud,
+                    exclude_folders=args.exclude_folders,
+                    force=args.force,
+                    start_paused=args.start_paused,
+                    allow_hidden_ticket=args.allow_hidden_ticket,
+                    source_share=norm_source_share,
+                    centralized=args.centralized,
+                )
+                return 0 if batch_id >= 0 else 1
             if args.discovery_depth < 0:
                 print(
                     f"[FATAL ERROR] --discovery-depth must be >= 0 (got {args.discovery_depth}).",
@@ -662,6 +815,15 @@ def main() -> int:
                         force=args.force,
                         start_paused=args.start_paused,
                         allow_hidden_ticket=args.allow_hidden_ticket,
+                        source_share=(
+                            (
+                                proj.extra_args.get("source_share", "")
+                                if isinstance(getattr(proj, "extra_args", None), dict)
+                                else ""
+                            )
+                            or args.source_share
+                        ),
+                        centralized=args.centralized,
                     )
                     if bid >= 0:
                         submitted_ids.append(bid)
@@ -729,6 +891,7 @@ def main() -> int:
             force=args.force,
             start_paused=args.start_paused,
             allow_hidden_ticket=args.allow_hidden_ticket,
+            centralized=args.centralized,
         )
         return 0 if batch_id >= 0 else 1
     except Exception as e:
