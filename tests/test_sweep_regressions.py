@@ -31,6 +31,8 @@ from autometashape.cluster import orchestrator as orch_mod  # noqa: E402
 from autometashape.cluster import staging as staging_mod  # noqa: E402
 from autometashape.cluster import updater as updater_mod  # noqa: E402
 from autometashape.core import crs_utils  # noqa: E402
+from autometashape.core import export as export_mod  # noqa: E402
+from autometashape.core import pipeline as pipeline_mod  # noqa: E402
 from autometashape.core import telemetry as tel_mod  # noqa: E402
 
 
@@ -548,6 +550,202 @@ class TestStep6UpdaterFleetAndLauncher(unittest.TestCase):
                     self.assertEqual(lw_mod._run_worker_lifecycle(), 0)
                 cmd2 = mock_popen_ovr.call_args[0][0]
                 self.assertEqual(cmd2[cmd2.index("--cpu-enable") + 1], "1")
+
+
+class TestStandaloneCpuEnableAndFallback(unittest.TestCase):
+    """Verify standalone pipeline/export set cpu_enable=False on discrete GPUs and restore on CPU fallback."""
+
+    def test_pipeline_standalone_cpu_enable_and_mesh_cpu_fallback_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            img_dir = os.path.join(td, "images")
+            out_dir = os.path.join(td, "out")
+            os.makedirs(img_dir)
+            os.makedirs(out_dir)
+            with open(os.path.join(img_dir, "IMG_0001.JPG"), "wb") as fh:
+                fh.write(b"\xff\xd8\xff\xd9")
+
+            observed_retry_hw: list[tuple[object, object]] = []
+            build_calls = [0]
+
+            fake_app = SimpleNamespace(
+                gpu_mask=0,
+                cpu_enable=True,
+                enumGPUDevices=lambda: [
+                    {"name": "Intel(R) Graphics", "mem_size": 0},
+                    {"name": "NVIDIA GeForce RTX 5080", "mem_size": 16 * (1024**3)},
+                ],
+                settings=SimpleNamespace(network_enable=False),
+            )
+            fake_doc = MagicMock()
+            fake_chunk = MagicMock()
+            fake_chunk.cameras = []
+            fake_chunk.model = None
+            fake_chunk.point_cloud = None
+            fake_chunk.depth_maps = MagicMock()
+            fake_chunk.elevation = None
+            fake_chunk.orthomosaic = None
+            fake_chunk.meta = {}
+
+            def _build_model_side_effect(*_a, **_kw) -> None:
+                build_calls[0] += 1
+                if build_calls[0] == 1:
+                    raise RuntimeError("CUDA GPU driver timeout")
+                observed_retry_hw.append((fake_app.gpu_mask, fake_app.cpu_enable))
+                fake_chunk.model = MagicMock()
+
+            fake_chunk.buildModel.side_effect = _build_model_side_effect
+            fake_doc.chunk = fake_chunk
+            fake_doc.chunks = [fake_chunk]
+            fake_doc.addChunk.return_value = fake_chunk
+
+            fake_ms = SimpleNamespace(
+                app=fake_app,
+                Document=lambda: fake_doc,
+                ReferencePreselectionMode=SimpleNamespace(ReferencePreselectionEstimated=0),
+                SurfaceType=SimpleNamespace(Arbitrary=0, HeightField=1),
+                FaceCount=SimpleNamespace(CustomFaceCount=0, MediumFaceCount=1),
+                DataSource=SimpleNamespace(DepthMapsData=0),
+                Interpolation=SimpleNamespace(EnabledInterpolation=0),
+            )
+
+            with (
+                patch.object(pipeline_mod, "Metashape", fake_ms),
+                patch.dict(os.environ, {}, clear=False),
+                redirect_stdout(io.StringIO()),
+            ):
+                os.environ.pop("AUTOMETASHAPE_EXPLICIT_GPU_MASK", None)
+                pipeline_mod.run_reconstruction(
+                    images_dir=img_dir,
+                    output_dir=out_dir,
+                    project_name="StandaloneGpu",
+                    network_enable=False,
+                    local_scratch_staging=False,
+                    align_photos=False,
+                    build_depth_maps=False,
+                    build_mesh=True,
+                    build_texture=False,
+                    build_dem=False,
+                    build_orthomosaic=False,
+                    build_point_cloud=False,
+                    export_obj=False,
+                    export_glb=False,
+                )
+
+            self.assertEqual(observed_retry_hw, [(0, True)])
+            self.assertEqual(fake_app.gpu_mask, 2)
+            self.assertFalse(fake_app.cpu_enable)
+
+            # CPU-only host (no discrete GPU) sets gpu_mask=0 and cpu_enable=True
+            fake_app_cpu = SimpleNamespace(
+                gpu_mask=2,
+                cpu_enable=False,
+                enumGPUDevices=lambda: [],
+                settings=SimpleNamespace(network_enable=False),
+            )
+            fake_ms_cpu = SimpleNamespace(
+                app=fake_app_cpu,
+                Document=lambda: fake_doc,
+                ReferencePreselectionMode=SimpleNamespace(ReferencePreselectionEstimated=0),
+            )
+            with (
+                patch.object(pipeline_mod, "Metashape", fake_ms_cpu),
+                patch.dict(os.environ, {}, clear=False),
+                redirect_stdout(io.StringIO()),
+            ):
+                os.environ.pop("AUTOMETASHAPE_EXPLICIT_GPU_MASK", None)
+                pipeline_mod.run_reconstruction(
+                    images_dir=img_dir,
+                    output_dir=out_dir,
+                    project_name="StandaloneCpu",
+                    network_enable=False,
+                    local_scratch_staging=False,
+                    align_photos=False,
+                    build_depth_maps=False,
+                    build_mesh=False,
+                    build_texture=False,
+                    build_dem=False,
+                    build_orthomosaic=False,
+                    build_point_cloud=False,
+                    export_obj=False,
+                    export_glb=False,
+                )
+            self.assertEqual(fake_app_cpu.gpu_mask, 0)
+            self.assertTrue(fake_app_cpu.cpu_enable)
+
+    def test_export_standalone_sets_cpu_enable_by_gpu_presence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            common_kw = dict(
+                project_path=os.path.join(td, "p.psx"),
+                project_dir=td,
+                output_dir=td,
+                project_name="Proj",
+                texture_format="png",
+                rebake_texture=False,
+                texture_pages=16,
+                fill_holes=True,
+                ghosting_filter=True,
+                import_model_path=None,
+                export_point_cloud=False,
+                point_cloud_format="laz",
+                export_dem=False,
+                export_orthomosaic=False,
+                ortho_resolution=0.05,
+                export_report=False,
+                report_title=None,
+                export_tiled_model=False,
+                tiled_model_format="cesium",
+                tile_size=256,
+                export_contours=False,
+                contour_interval=1.0,
+                contours_format="shp",
+                remove_lighting=False,
+                delighting_color_mode=False,
+                calibrate_colors=False,
+                smooth_mesh=False,
+                smooth_strength=3.0,
+                decimate_mesh=None,
+                export_glb=False,
+                export_obj=False,
+                export_fbx=False,
+                export_ply=False,
+                export_dxf=False,
+                export_tie_points=False,
+            )
+
+            def _run_with_gpus(devs: list[dict]) -> SimpleNamespace:
+                fake_app = SimpleNamespace(gpu_mask=0, cpu_enable=True, enumGPUDevices=lambda: devs)
+                fake_chunk = SimpleNamespace(
+                    model=SimpleNamespace(textures=[], faces=[1], vertices=[1, 2, 3]),
+                    crs=None,
+                    elevation=None,
+                    orthomosaic=None,
+                    point_cloud=None,
+                    tiled_model=None,
+                )
+                fake_doc = SimpleNamespace(chunk=fake_chunk)
+                fake_ms = SimpleNamespace(app=fake_app)
+                with (
+                    patch.object(export_mod, "Metashape", fake_ms),
+                    patch.dict(os.environ, {}, clear=False),
+                    patch.object(sys, "argv", ["metashape_export.py"]),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    os.environ.pop("AUTOMETASHAPE_EXPLICIT_GPU_MASK", None)
+                    export_mod._export_opened_document(fake_doc, **common_kw)
+                return fake_app
+
+            gpu_app = _run_with_gpus(
+                [
+                    {"name": "Intel(R) Graphics", "mem_size": 0},
+                    {"name": "NVIDIA GeForce RTX 5080", "mem_size": 16 * (1024**3)},
+                ]
+            )
+            self.assertEqual(gpu_app.gpu_mask, 2)
+            self.assertFalse(gpu_app.cpu_enable)
+
+            cpu_app = _run_with_gpus([])
+            self.assertEqual(cpu_app.gpu_mask, 0)
+            self.assertTrue(cpu_app.cpu_enable)
 
 
 if __name__ == "__main__":

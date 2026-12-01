@@ -1882,9 +1882,16 @@ def run_reconstruction(
     elif not is_network_worker:
         if discrete_mask:
             Metashape.app.gpu_mask = discrete_mask
-            print(f"[Hardware] GPU: {', '.join(active_gpu_names)} (Mask: {discrete_mask})", flush=True)
+            if hasattr(Metashape.app, "cpu_enable"):
+                Metashape.app.cpu_enable = False
+            print(
+                f"[Hardware] GPU: {', '.join(active_gpu_names)} (Mask: {discrete_mask}, CPU assist: Off)",
+                flush=True,
+            )
         else:
             Metashape.app.gpu_mask = 0
+            if hasattr(Metashape.app, "cpu_enable"):
+                Metashape.app.cpu_enable = True
             print("[Hardware] Running on CPU.", flush=True)
     elif discrete_mask > 0:
         cur_mask = getattr(Metashape.app, "gpu_mask", None)
@@ -4249,6 +4256,7 @@ def run_reconstruction(
                     print(f"\n[WARNING] GPU meshing encountered driver exception: {e}", flush=True)
                     print("  [Fallback] Retrying surface meshing on CPU (all threads)...", flush=True)
                     orig_gpu_mask = Metashape.app.gpu_mask
+                    orig_cpu_enable = getattr(Metashape.app, "cpu_enable", None)
                     if orig_gpu_mask:
                         restore_mask = orig_gpu_mask
                     elif explicit_worker_mask:
@@ -4260,6 +4268,8 @@ def run_reconstruction(
                         restore_mask = discrete_mask
                     try:
                         Metashape.app.gpu_mask = 0
+                        if hasattr(Metashape.app, "cpu_enable"):
+                            Metashape.app.cpu_enable = True
                         chunk.buildModel(
                             surface_type=surf_enum,
                             source_data=Metashape.DataSource.DepthMapsData,
@@ -4271,6 +4281,8 @@ def run_reconstruction(
                         print("  [Fallback] CPU surface meshing succeeded!", flush=True)
                     finally:
                         Metashape.app.gpu_mask = restore_mask
+                        if orig_cpu_enable is not None and hasattr(Metashape.app, "cpu_enable"):
+                            Metashape.app.cpu_enable = orig_cpu_enable
                         print("  [Hardware] Restored GPU acceleration for texture baking.", flush=True)
             _clear_chunk_ops(
                 chunk,

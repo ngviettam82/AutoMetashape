@@ -355,7 +355,19 @@ def _export_opened_document(
     elif not is_network_worker:
         if discrete_mask:
             Metashape.app.gpu_mask = discrete_mask
-            print(f"[Hardware] GPU: {', '.join(active_gpu_names)} (Mask: {discrete_mask})", flush=True)
+            if hasattr(Metashape.app, "cpu_enable"):
+                Metashape.app.cpu_enable = False
+            print(
+                f"[Hardware] GPU: {', '.join(active_gpu_names)} (Mask: {discrete_mask}, CPU assist: Off)",
+                flush=True,
+            )
+        else:
+            ms_app = getattr(Metashape, "app", None)
+            if ms_app is not None:
+                ms_app.gpu_mask = 0
+                if hasattr(ms_app, "cpu_enable"):
+                    ms_app.cpu_enable = True
+            print("[Hardware] Running on CPU.", flush=True)
     elif discrete_mask > 0:
         cur_mask = getattr(Metashape.app, "gpu_mask", None)
         if cur_mask in (0, 0xFFFFFFFF, -1, None):
