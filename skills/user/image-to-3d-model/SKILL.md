@@ -1,6 +1,6 @@
 ---
 name: image-to-3d-model
-description: "Reconstructs high-precision 3D models (OBJ, GLB, FBX, PLY), dense point clouds (LAZ, LAS, PLY, E57), hierarchical 3D tiles (Cesium, TLS, SLPK), elevation models (DEM), topographic contours (SHP, DXF), orthomosaics, and calibration reports. Supports distributed network cluster processing, pipelined compute-export overlap, target marker detection, GCP reference, radiometric color calibration, MVS depth maps, ground classification, and texture delighting. Use when generating 3D models, point clouds, tiled models, elevation models, contours, or reports from drone or camera captures."
+description: "Reconstructs high-precision 3D models (OBJ, GLB, FBX, PLY), dense point clouds (LAZ, LAS, PLY, E57), hierarchical 3D tiles (Cesium, TLS, SLPK), elevation models (DEM), topographic contours (SHP, DXF), orthomosaics, and calibration reports. Supports distributed independent and centralized multi-worker cluster processing, target marker detection, GCP reference, radiometric color calibration, MVS depth maps, ground classification, and texture delighting. Use when generating 3D models, point clouds, tiled models, elevation models, contours, or reports from drone or camera captures."
 audience: user
 status: stable
 owners:
@@ -140,11 +140,11 @@ As a Senior Certified Photogrammetrist & Geomatics Specialist, the agent follows
    - Planar Hole Closing: Optional aperture sealing (`--close-holes` invokes `chunk.model.closeHoles(level=30)`).
    - Laplacian Smoothing (`--smooth-mesh`, `--smooth-strength 3.0`): Applies Laplacian smoothing preserving sharp feature edges.
    - Decimation (`--decimate-mesh <N>`): Decimates mesh geometry to target polygon face budget.
-   - Multi-Format Mesh Export: Wavefront OBJ + PNG/TIFF (`--export-obj`), Binary GLB (`--export-glb`), Autodesk FBX (`--export-fbx`), Stanford PLY (`--export-ply`), and AutoCAD DXF (`--export-dxf`).
+   - Multi-Format Mesh Export & Format-Aware Georeferencing: Wavefront OBJ + PNG/TIFF (`--export-obj`), Binary GLB (`--export-glb`), Autodesk FBX (`--export-fbx`), Stanford PLY (`--export-ply`), and AutoCAD DXF (`--export-dxf`). For projected survey chunks, `OBJ`/`DXF`/`PLY` export in unshifted true UTM world coordinates (`save_metadata_xml=True` with `<project>.prj`, and `save_colors=False` on textured OBJ to reduce file size), whereas binary float32 `GLB`/`FBX` apply a rounded 100 m horizontal shift (`require_shift=True`) documented alongside glTF Y-up (`X_east=x, Y_north=-z, Z_up=y`) transforms in `<project>_model_georef.json`.
 
 6. **Hierarchical 3D Tiled Model (LOD / Web GIS)**:
    - 3D Tiled Model Generation (`--build-tiled-model`): Builds multiresolution hierarchical LOD mesh tiles directly from depth maps (`chunk.buildTiledModel()`).
-   - Format Support (`--tiled-model-format [cesium|tls|slpk|osgb]`): Exports Cesium 3D Tiles (`tileset.json` + `b3dm`) for web GIS (CesiumJS, Unreal Engine), Agisoft TLS (`.tls`), Esri Scene Layer Package (`.slpk`), or OpenSceneGraph (`.osgb`).
+   - Format Support (`--tiled-model-format [cesium|tls|slpk|osgb]`): Exports Cesium 3D Tiles (`tileset.json` + `b3dm`, explicitly georeferenced in `EPSG::4326` locally and via cluster `ExportTiledModel`) for web GIS (CesiumJS, Unreal Engine), Agisoft TLS (`.tls`), Esri Scene Layer Package (`.slpk`), or OpenSceneGraph (`.osgb`).
 
 7. **Texture Atlas & Delighting (Shadow Removal)**:
    - Bakes a deterministic 16-page 8K (`16 x 8192 x 8192`) UV atlas by default (customizable via `--texture-pages`), reusing existing Metashape 2.2.2 `BuildUV/page_count` textures automatically on `--resume`.
@@ -179,24 +179,15 @@ When a parent directory contains multiple independent survey projects (e.g. `Sur
    - For deep 3D geometric verification beyond file headers (double-shells, detached ICP fragments, mixed multi-site folders, coverage gaps), run [skills/user/photogrammetry-forensic-audit/SKILL.md](../photogrammetry-forensic-audit/SKILL.md).
 4. **Batch Summary**: Present a consolidated Markdown table reporting photo counts, aligned cameras, face counts, orthomosaic GSD, and deliverable paths.
 
-### 4. Pipelined Compute-Export Overlap Engine
+### 4. Sequential Single-Project Export & Centralized Cluster Overlap
 
-In high-throughput multi-project workflows, exporting assets (glTF baking, OBJ formatting, multi-page 8K TIFF compression, GeoTIFF DEM generation) takes 25% to 40% of total turnaround time. Because asset export is 99% CPU and disk I/O, running exports sequentially on the cluster forces multi-GPU worker nodes to sit completely idle.
+In standalone and `worker_limit=1` cluster runs, each project reconstructs, textures, and exports its requested assets sequentially inside the worker/local session before saving the final `.psx` archive (ensuring deterministic deliverables and zero partial-export races).
 
-The **Pipelined Compute-Export Overlap Engine** decouples reconstruction from asset exporting:
-1. **Reconstruction Export Flag Suppression**:
-   - When batch mode runs with pipelined overlap enabled, the caller passes `--no-export-glb --no-export-obj --no-export-dem --no-export-ortho` to `scripts/metashape_reconstruction.py`.
-   - As soon as 3D meshing and texturing are saved in `Project_N.psx`, the cluster releases all GPU worker nodes immediately.
-2. **Immediate Cluster Advancement**:
-   - The coordinator instantly dispatches `Project_N+1` to the GPU cluster workers.
-3. **Concurrent Background Host CPU Export**:
-   - The host machine asynchronously launches `scripts/metashape_export.py` in the background for `Project_N`.
-   - **Process Concurrency Throttle (1 to 8, Default: 5)**: Bounds the number of concurrent export jobs to prevent host RAM exhaustion (each 8K atlas bake requires 8–16 GB RAM) and NVMe write-queue saturation.
-   - If maximum concurrent export slots are full when `Project_N+1` finishes, the subsequent project waits in a background thread while the cluster continues crunching `Project_N+2`.
+For multi-project GPU acceleration without single-worker blocking, `--centralized` cluster batches (`scripts/submit_cluster_batch.py --centralized` or `scripts/cluster_supervisor.py --centralized`) subdivide heavy compute stages (`MatchPhotos`, `AlignCameras`, `BuildDepthMaps`, `BuildModel`, `BuildOrthomosaic`) across all available cluster workers while automatically overlapping subsequent queued projects across single-node I/O, texturing, and export stages.
 
 ```
-GPU Cluster: [Reconstruct Project 1 (GPU)] ──> [Reconstruct Project 2 (GPU)] ──> [Reconstruct Project 3 (GPU)]
-Host CPU:                                     [Export Project 1 (CPU)]      ──> [Export Project 2 (CPU)]
+Centralized Project 1: [Subdivided GPU Stages: All Workers] -> [Single-Node UV/Texture/Export]
+Centralized Project 2:                                         [Subdivided GPU Stages: All Workers] -> [Single-Node Export]
 ```
 
 ### 5. Distributed LAN Cluster Processing
@@ -261,7 +252,7 @@ python scripts/metashape_reconstruction.py --images "D:/Surveys/Site_A" --preset
     --preset pro `
     --network-enable --network-host 192.168.1.100 --network-port 5840 --network-path "\\HOST_PC\SharedMetashape"
 
-# Decoupled Pipelined Reconstruction (Export Suppressed for Host Background Overlap):
+# Native .psx Checkpoint Only (Defer Deliverable Exports to Later scripts/metashape_export.py Run):
 & "C:/Program Files/Agisoft/Metashape Pro/metashape.exe" -r scripts/metashape_reconstruction.py `
     --images "D:/Surveys/Site_A" `
     --preset pro `
@@ -287,10 +278,10 @@ Reconstruction outputs must satisfy the following quality criteria:
 5. **Shutter Mechanics Conformance**: Rolling shutter compensation verified as DISABLED for mechanical leaf shutters (e.g. DJI `M3E`, `M4E`, `FC6310`, Zenmuse P1, Zenmuse L2) and isolated close-range hovering ICP islands, and ENABLED (`Regularized`) for aerial CMOS rolling shutters (e.g. DJI Air 2S `FC3411`, Air 3S `FC9113` / `FC9589`, Hasselblad Mavic 3 `L2D-20c`).
 6. **Zero-Neural ICP Bridge Pre-MVS Quality Gate** (when disconnected overlapping orbits are bridged): Every aligned candidate and `_ICP_Rescue` chunk passes `_isolate_coherent_sub_islands()` (zero `< 12`-cam detached internal fragments leaked), satisfies `fitness_15cm >= 35%`, `MedErr <= 10 cm`, `0.90 <= scale <= 1.10`, `tilt <= 5°`, `|k4| < 0.05`, disables bridged camera GPS references, and clears Stage-0 dense assets before unified MVS.
 7. **Point Cloud Integrity**: When opt-in `--build-point-cloud --export-point-cloud` is requested, `<project>_point_cloud.laz` (or `.las`, `.ply`, `.e57`) must be generated and non-empty.
-8. **Surface Topology**: Arbitrary (`2,000,000` faces default in `pro`) or HeightField surface mesh free from degenerate zero-area faces.
+8. **Surface Topology & Model Georeferencing**: Arbitrary (`2,000,000` faces default in `pro`) or HeightField surface mesh free from degenerate zero-area faces; projected `OBJ`/`DXF`/`PLY` exported unshifted with `<project>.prj` + `metadata.xml` (`save_colors=False` on textured OBJ), and float32 `GLB`/`FBX` paired with `<project>_model_georef.json` shift/axis metadata.
 9. **8K Texture Atlas**: Deterministic 16-page 8K ($16 \times 8192 \times 8192$) atlas with zero unmapped black voids (reused on `--resume` without redundant re-baking).
 10. **Elevation Models & Contours**: GeoTIFF orthomosaic (`<project>_orthomosaic.tif` at `5 cm/px` default in metric UTM CRS) and optional `<project>_dem.tif` / `<project>_contours.shp` exported with accompanying `.tfw` / `.prj` files.
-11. **Tiled Model**: Cesium 3D Tiles (`tileset.json`) or TLS archive exported with valid LOD bounding hierarchy when enabled.
+11. **Tiled Model**: Cesium 3D Tiles (`tileset.json` in `EPSG::4326`) or TLS/SLPK/OSGB archive exported with valid LOD bounding hierarchy when enabled.
 12. **Quality Report**: `<project>_report.pdf` generated containing camera calibration parameters and error estimates when `--export-report` is enabled.
 13. **Native Project**: Native `<project>.psx` archive saved with portable camera paths and loadable in Agisoft Metashape Professional GUI.
 

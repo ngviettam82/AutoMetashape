@@ -75,21 +75,22 @@ flowchart TD
      "port": "5840",
      "root": "\\\\HOST_PC\\ResultSSD",
      "source_root": "\\\\HOST_PC\\DataSSD",
-     "cpu_enable": 1
+     "cpu_enable": 0
    }
    ```
    ```powershell
    .\launch_worker.bat --non-interactive --result-share "\\HOST_PC\ResultSSD" --source-share "\\HOST_PC\DataSSD"
    ```
-3. **Built-In Pre-Flight Diagnostics & Dynamic GPU Bitmask Probing**:
+3. **Built-In Pre-Flight Diagnostics, Dynamic GPU Bitmask & Discrete-GPU CPU Default**:
    - Locates `metashape.exe` across `%ProgramFiles%` and drives `C:`–`G:`, verifies TCP 5840 and SMB shares, and auto-reconnects every 10 s on disconnect.
    - **Dynamic Metashape Discrete GPU Bitmask (`probe_metashape_gpu_mask()`)**: When `--gpu-mask` is omitted or `"Auto"`, `scripts/launch_worker.py` queries `Metashape.app.enumGPUDevices()` (`source/autometashape/cluster/hardware.py`) to select discrete GPUs while excluding Intel UHD/HD/Iris/Core Ultra Arc iGPUs, AMD 610M–890M/Vega APUs, and software renderers. For example, `[0] Intel Graphics, [1] NVIDIA RTX` dynamically computes `1 << 1 = 2` (`0b10` -> `GPU=2` in telemetry), single-GPU hosts compute `1`, dual-GPU hosts compute `3` or `6`, and CPU-only hosts compute `0` — never hardcoded. Overrides poisoned `HKCU` Registry `gpu_mask=0` or mixed `4294967295`. Explicit overrides (`--gpu-mask <N>`) persist `"gpu_mask_explicit": true`.
+   - **Automatic Discrete-GPU `--cpu-enable 0` Default**: When discrete GPU(s) are active and the operator did not explicitly set `--cpu-enable`, `scripts/launch_worker.py` automatically defaults to `--cpu-enable 0` (and migrates legacy unflagged `"cpu_enable": 1` configs to `0`) so GPU compute isn't contended by CPU worker threads, while automatically falling back to `--cpu-enable 1` on CPU-only nodes (`gpu_mask=0`) and honoring explicit `--cpu-enable 1` (`"cpu_enable_explicit": true`).
 
 ### 2. Local NVMe Scratch Staging, Independent Mode & Offline Open3D Bridge Runtime
 
 1. **Canonical Cluster Dispatch Modes & Scratch Staging**:
    - **Independent Project Mode (Default, `--network-independent-workers`, `worker_limit=1`)**: Each project runs atomically on 1 dedicated worker (zero worker hopping or SMB stage syncs; highest throughput when queued projects `>=` workers).
-   - **Centralized Multi-Worker Concurrent Mode (`--centralized`, `worker_limit=ALL`)**: Available via `submit_cluster_batch.py --centralized` and `cluster_supervisor.py --centralized`. Subdivides heavy GPU/compute stages (`MatchPhotos`, `AlignCameras`, `BuildDepthMaps`, `BuildModel`, `BuildOrthomosaic`) across all available workers while automatically overlapping the next queued project whenever a project enters single-node stages (`BuildUV`, `BuildTexture`, `ExportModel`, `ExportRaster`), with full Pro hygiene + Open3D ICP bridge + chunk-key reconciliation parity (`reconcile_staged_psx_chunk_id`). Opt out to blocking sequential dispatch only via `--no-network-independent-workers --sequential`.
+   - **Centralized Multi-Worker Concurrent Mode (`--centralized`, `worker_limit=ALL`)**: Available via `submit_cluster_batch.py --centralized` and `cluster_supervisor.py --centralized`. Subdivides heavy GPU/compute stages (`MatchPhotos`, `AlignCameras`, `BuildDepthMaps`, `BuildModel`, `BuildOrthomosaic`) across all available workers while automatically overlapping the next queued project whenever a project enters single-node stages (`BuildUV`, `BuildTexture`, `ExportModel`, `ExportRaster`), with full CLI/workflow parity (`--build-dem`, `--build-tiled-model`, `--tiled-model-format`, `--export-glb`/`obj`/`fbx`/`ply`/`dxf`/`dem`/`ortho`/`point-cloud`/`report`, `--crs`, `--detect-markers`, `--import-reference`, `--classify-ground`/`--classify-points`, `--close-holes`, `--smooth-mesh`, `--decimate-mesh`, `--calibrate-colors`, `--remove-lighting`, `--build-contours`), Pro hygiene + Open3D ICP bridge + chunk-key reconciliation (`reconcile_staged_psx_chunk_id`), and fail-fast guard against `--multi-chunk`. Opt out to blocking sequential dispatch only via `--no-network-independent-workers --sequential`.
    - **Local NVMe Scratch Staging (`--local-scratch-staging` / `--stage-local`, Independent Mode)**: Workers automatically select the fastest internal fixed non-system NVMe/SATA volume with `>= 100 GB` free (`--min-scratch-free-gb`), rejecting mapped network drives (`DRIVE_REMOTE`), removable media, and external USB/FireWire/SD/MMC enclosures (`BusTypeUsb`), and safely falling back to direct network output when local headroom is below threshold. Pass `--no-local-scratch-staging` for host-pinned runs; `--centralized` always operates directly on shared storage.
 2. **Staged PSX Chunk-ID Reconciliation & Atomic Deliverable Sync**: Before replacing `.files/` on Result Share, `reconcile_staged_psx_chunk_id()` aligns single ICP-merged chunk directories (e.g. `3/` -> `0/`) with the shared `.psx` stub (`project.zip/doc.xml`) so post-`RunScript` commits never trigger `Can't open file: .../0/chunk.zip`. Deliverables sync atomically, `_autometashape_status.json` finalizes `status="completed"` (`progress=100.0`), and PID+hash-isolated local scratch is purged cleanly.
 3. **Portable Offline Open3D Bridge Runtime (`.cluster/bridge_runtime/`)**:
@@ -179,7 +180,7 @@ Never compose ad-hoc dispatch scripts in chat or scratch directories — strictl
 
 1. **Governance Rules**:
    - **Zero Blind Fleet Kills**: Never push unverified updates across all nodes simultaneously. Validate **ONE canary worker** first (`inprogress -> offline -> ready` within 30–60 s) before staggered rollout.
-   - **Coordinator Exemption & Selective Remote-Only Rollouts**: Exclude the coordinator host from remote updates. When the coordinator runs directly from the local Git working tree or holds a multi-hour mega-project, update remote nodes individually (`--node <host>`) instead of `--node all`, stage new batches with `submit_cluster_batch.py --start-paused`, confirm all remote workers reboot on the new commit, and then unpause via `manage_queue.py unpause`.
+   - **Coordinator Exemption & Selective Remote-Only Rollouts**: `update_fleet.py` automatically excludes the local coordinator host worker (`is_coordinator_worker()`) from `--node canary` and `--node all` rollouts by default (pass `--include-coordinator` only when explicitly targeting a coordinator-hosted worker). When targeting individual nodes, pass `--node <host>`, stage new batches with `submit_cluster_batch.py --start-paused`, confirm all remote workers reboot on the new commit, and then unpause via `manage_queue.py unpause`.
    - **Canonical Directory & Zero-OS-Python Invariants**: `%USERPROFILE%\Documents\AutoMetashape` is the only permissible fixed local path on workers; `launch_worker.bat` and `reexec_supervisor` run strictly on Metashape's bundled Python without requiring Git or system Python on remote workers.
 2. **Fleet Updater CLI (`scripts/update_fleet.py` / `update_fleet.bat`)**:
    ```powershell
@@ -187,7 +188,8 @@ Never compose ad-hoc dispatch scripts in chat or scratch directories — strictl
    .\update_fleet.bat --root "\\HOST_PC\ResultSSD" --node canary
    .\update_fleet.bat --root "\\HOST_PC\ResultSSD" --node Admin-pc          # default --force
    .\update_fleet.bat --root "\\HOST_PC\ResultSSD" --node Admin-pc --safe   # skip if busy
-   .\update_fleet.bat --root "\\HOST_PC\ResultSSD" --node all
+   .\update_fleet.bat --root "\\HOST_PC\ResultSSD" --node all               # remote workers only
+   .\update_fleet.bat --root "\\HOST_PC\ResultSSD" --node all --include-coordinator
    .\update_fleet.bat --root "\\HOST_PC\ResultSSD" --node Admin-pc --no-restart
    ```
 3. **Decoupled Handshake, Watchdog-First Force Abort & Stale-ID Recovery**:
