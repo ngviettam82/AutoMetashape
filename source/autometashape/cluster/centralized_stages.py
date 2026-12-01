@@ -240,11 +240,8 @@ def _reconcile_chunk_key_inplace(
         return chunk
 
     _save_doc_clean(doc, psx_abs)
-    if hasattr(doc, "clear"):
-        try:
-            doc.clear()
-        except Exception:
-            pass
+    # Never call doc.clear() inside a network RunScript: clearing clears the bound worker files_path
+    # and causes Metashape Worker's epilogue to crash with "Error: Empty files path".
 
     ok, _old_id, _new_id = reconcile_staged_psx_chunk_id(
         local_stage_dir=os.path.dirname(psx_abs),
@@ -553,6 +550,20 @@ def run_centralized_post_align_stage(
     try:
         emit_ipc_stage("align", "Post-Alignment Hygiene, ICP Bridge, Gradual Selection & Auto-Crop", progress=25.0)
         cams = list(getattr(chunk, "cameras", None) or [])
+        all_chunks = list(getattr(doc, "chunks", None) or [])
+        if (
+            _get_chunk_meta(chunk, "_autometashape_alignment_finalized") == "1"
+            and len(all_chunks) == 1
+            and getattr(chunk, "key", None) == target_chunk_key
+        ):
+            aligned_ok = sum(1 for c in cams if getattr(c, "transform", None) and getattr(c, "enabled", True))
+            print(
+                f"  [Post-Align] Chunk {target_chunk_key} already finalized cleanly "
+                f"({aligned_ok}/{len(cams)} cameras); skipping duplicate run idempotently.",
+                flush=True,
+            )
+            return {"aligned": aligned_ok, "chunk_key": target_chunk_key, "skipped": True}
+
         aligned_count = sum(1 for c in cams if getattr(c, "transform", None) and getattr(c, "enabled", True))
         enabled_count = sum(1 for c in cams if getattr(c, "enabled", True))
         if aligned_count < 2:

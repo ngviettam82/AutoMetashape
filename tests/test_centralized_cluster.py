@@ -641,10 +641,30 @@ class TestCentralizedTaskBuilderAndWorkers(unittest.TestCase):
                 mock_crop.assert_not_called()
                 self.assertEqual(res_pa["chunk_key"], 0)
                 self.assertIn("anchor=12.5", lifecycle)
-                self.assertIn("clear", lifecycle)
+                self.assertNotIn("clear", lifecycle)
                 self.assertIn("reconcile=0", lifecycle)
                 self.assertIn("open", lifecycle)
                 self.assertEqual(reconciled_ch.meta.get("_autometashape_alignment_finalized"), "1")
+
+                # Re-running post_align on already-finalized chunk 0 skips idempotently without ICP/reopen
+                reconciled_ch.meta["_autometashape_alignment_finalized"] = "1"
+                with (
+                    patch.object(cs_mod, "Metashape", fake_ms),
+                    patch.dict(sys.modules, {"autometashape.core.pipeline": fake_pipe_full}),
+                    patch.object(cs_mod, "classify_and_quarantine_islands") as mock_audit_skip,
+                    patch.object(cs_mod, "bridge_disconnected_islands") as mock_bridge_skip,
+                ):
+                    res_skip = cs_mod.run_centralized_post_align_stage(
+                        images_dir=img_dir,
+                        rel_psx="Result/SiteB/SiteB.psx",
+                        output_dir=out_dir,
+                        rel_output="Result/SiteB",
+                        network_path=net_root,
+                        target_chunk_key=0,
+                    )
+                self.assertTrue(res_skip.get("skipped"))
+                mock_audit_skip.assert_not_called()
+                mock_bridge_skip.assert_not_called()
 
                 # Finalize stage writes completed/100.0 status sidecar
                 status_out = os.path.join(out_dir, "_autometashape_status.json")

@@ -909,6 +909,107 @@ class TestAlignmentHygiene(unittest.TestCase):
         s_door = ah.compute_block_backbone_score(doorway)[0]
         self.assertGreater(s_fac, s_door)
 
+    def test_interflight_gps_xy_bias_preserves_wide_backbone_and_rejects_z_warp(self) -> None:
+        """Wide mission survey with tight Z and <24m tail XY bias beats compact manual; warped Z fails."""
+        base_lon, base_lat = 106.6880, 10.7654
+        deg_m = 1.0 / 111320.0
+        cos_lat = math.cos(math.radians(base_lat))
+        cams: list[_FakeCamera] = []
+        projs: dict[_FakeCamera, list[SimpleNamespace]] = {}
+
+        def _add(
+            key: int,
+            label: str,
+            dx_m: float,
+            dy_m: float,
+            z: float,
+            err_dx: float = 0.0,
+            err_dy: float = 0.0,
+            err_dz: float = 0.0,
+        ) -> _FakeCamera:
+            lon = base_lon + dx_m * deg_m / cos_lat
+            lat = base_lat + dy_m * deg_m
+            est_lon = base_lon + (dx_m + err_dx) * deg_m / cos_lat
+            est_lat = base_lat + (dy_m + err_dy) * deg_m
+            c = _FakeCamera(key, label, f"/p/{label}.jpg", lon, lat, z, est_lon, est_lat, z + err_dz)
+            cams.append(c)
+            projs[c] = []
+            return c
+
+        def _chain(group: list[_FakeCamera], start_tid: int, stride2: bool = False) -> int:
+            tid = start_tid
+            for i in range(len(group) - 1):
+                for _ in range(20):
+                    projs[group[i]].append(SimpleNamespace(track_id=tid))
+                    projs[group[i + 1]].append(SimpleNamespace(track_id=tid))
+                    tid += 1
+            if stride2:
+                for i in range(len(group) - 2):
+                    for _ in range(20):
+                        projs[group[i]].append(SimpleNamespace(track_id=tid))
+                        projs[group[i + 2]].append(SimpleNamespace(track_id=tid))
+                        tid += 1
+            return tid
+
+        # 1. Wide 100-cam 2-connected mission across 200x200m:
+        #    85% tight (<4m XY, <0.5m Z), 15% flight with 16.5m XY GPS offset & 0.3m Z
+        mission_grp = []
+        for i in range(100):
+            dx = -100.0 + (i % 10) * 22.0
+            dy = -100.0 + (i // 10) * 22.0
+            if i < 85:
+                mission_grp.append(_add(i, f"mis_{i}", dx, dy, 130.0, err_dx=1.5, err_dy=-1.0, err_dz=0.2))
+            else:
+                mission_grp.append(_add(i, f"mis_{i}", dx, dy, 137.0, err_dx=-10.6, err_dy=-12.7, err_dz=-0.3))
+
+        # 2. Compact 35-cam manual island inside scene bounds (tight 25x25m, overlapping mission)
+        manual_grp = [
+            _add(200 + i, f"man_{i}", -12.0 + (i % 5) * 6.0, -12.0 + (i // 5) * 4.0, 64.0, 0.2, 0.2, 0.1)
+            for i in range(35)
+        ]
+
+        # 3. Vertically warped 40-cam 2-connected island (dZ +/-12m -> spread_dZ > 10m -> MUST be rejected)
+        warped_grp = [
+            _add(
+                300 + i,
+                f"warp_{i}",
+                -80.0 + (i % 8) * 22.0,
+                -80.0 + (i // 8) * 35.0,
+                100.0,
+                err_dx=1.0,
+                err_dy=1.0,
+                err_dz=12.0 if i % 2 == 0 else -12.0,
+            )
+            for i in range(40)
+        ]
+
+        tid = _chain(mission_grp, 1, stride2=True)
+        # Model dense intra-flight Nadir connectivity (mis_85 sees >=3 Nadir neighbors vs 2 OB neighbors)
+        for j in (88, 89):
+            for _ in range(20):
+                projs[mission_grp[85]].append(SimpleNamespace(track_id=tid))
+                projs[mission_grp[j]].append(SimpleNamespace(track_id=tid))
+                tid += 1
+        tid = _chain(manual_grp, tid)
+        tid = _chain(warped_grp, tid, stride2=True)
+        chunk = SimpleNamespace(
+            cameras=cams,
+            sensors=[],
+            crs=_IdentityCrs(),
+            transform=SimpleNamespace(matrix=_IdentityMatrix()),
+            tie_points=SimpleNamespace(
+                projections=projs,
+                points=[SimpleNamespace(track_id=t, valid=True) for t in range(1, tid)],
+            ),
+            optimizeCameras=lambda **_kw: None,
+        )
+        res = ah.classify_and_quarantine_islands(chunk, edge_min=15, reoptimize=False)
+
+        self.assertEqual(sorted(res["main_island"]), sorted(c.key for c in mission_grp))
+        self.assertEqual(len(res["bridge_candidates"]), 1)
+        self.assertEqual(sorted(res["bridge_candidates"][0]), sorted(c.key for c in manual_grp))
+        self.assertEqual(sorted(res["quarantined_keys"]), sorted(c.key for c in warped_grp))
+
 
 if __name__ == "__main__":
     unittest.main()

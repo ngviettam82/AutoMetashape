@@ -748,6 +748,7 @@ def _evaluate_island_rigidity(
         span_xy_m = 0.0
         sim3_p95_dz = _percentile(raw_dz_devs, 0.95)
         sim3_p95_dxy = _percentile(raw_dxy_devs, 0.95)
+        sim3_p75_dxy = _percentile(raw_dxy_devs, 0.75)
         sim3_valid = False
         if len(paired_locs) >= 3:
             _finfo, ref_enu = project_pts_to_local_enu_m(crs, paired_locs)
@@ -786,6 +787,7 @@ def _evaluate_island_rigidity(
                                 err_dzs.append(abs(pz - dp[2]))
                             sim3_p95_dz = _percentile(err_dzs, 0.95)
                             sim3_p95_dxy = _percentile(err_dxys, 0.95)
+                            sim3_p75_dxy = _percentile(err_dxys, 0.75)
                             sim3_valid = True
                     except ValueError:
                         pass
@@ -801,6 +803,7 @@ def _evaluate_island_rigidity(
         p95_xy = 0.0
         sim3_p95_dz = 0.0
         sim3_p95_dxy = 0.0
+        sim3_p75_dxy = 0.0
         sim3_valid = False
         span_xy_m = 0.0
 
@@ -831,7 +834,15 @@ def _evaluate_island_rigidity(
         and sim3_p95_dz <= (max_internal_dz_spread_m + span_bonus_m)
         and sim3_p95_dxy <= (max_internal_dxy_spread_m + span_bonus_m)
     )
-    is_rigid = strict_rigid or smooth_drift_rigid or sim3_rigid
+    core_xy_rigid = (
+        has_gps
+        and int_dz_spread <= (max_internal_dz_spread_m + span_bonus_m)
+        and sim3_p95_dz <= (max_internal_dz_spread_m + span_bonus_m)
+        and sim3_p75_dxy <= (max_internal_dxy_spread_m + span_bonus_m)
+        and sim3_p95_dxy <= (3.0 * max_internal_dxy_spread_m)
+        and (not nbr_dz_diffs or _percentile(nbr_dz_diffs, 0.90) <= 3.5)
+    )
+    is_rigid = strict_rigid or smooth_drift_rigid or sim3_rigid or core_xy_rigid
     is_catastrophic = (
         has_gps and (sim3_p95_dz > 25.0 or sim3_p95_dxy > 30.0) and not (strict_rigid or smooth_drift_rigid)
     )
@@ -846,6 +857,7 @@ def _evaluate_island_rigidity(
         "p95_xy": p95_xy,
         "sim3_p95_dz": sim3_p95_dz,
         "sim3_p95_dxy": sim3_p95_dxy,
+        "sim3_p75_dxy": sim3_p75_dxy,
         "med_dx": med_dx,
         "med_dy": med_dy,
         "med_dz": med_dz,
@@ -2010,7 +2022,7 @@ def classify_and_quarantine_islands(
                 not rig_i["is_catastrophic"]
                 and rig_i["int_dz_spread"] <= max_internal_dz_spread_m
                 and rig_i["sim3_p95_dz"] <= max_internal_dz_spread_m
-                and rig_i["sim3_p95_dxy"] <= 2.0 * max_internal_dxy_spread_m
+                and rig_i["sim3_p95_dxy"] <= 3.0 * max_internal_dxy_spread_m
                 and backbone_scores[i][0] >= 5.0 * backbone_scores[main_idx][0]
             ):
                 main_idx = i
