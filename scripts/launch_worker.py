@@ -329,13 +329,21 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
     )
 
     # CPU Enable Resolution
+    cpu_enable_explicit = False
+    is_legacy_auto_cpu = False
     if args.cpu_enable is not None:
-        cpu_enable = args.cpu_enable
+        cpu_enable = 1 if int(args.cpu_enable) else 0
+        cpu_enable_explicit = True
     elif "cpu_enable" in saved_config:
         try:
-            cpu_enable = 1 if int(saved_config["cpu_enable"]) else 0
+            parsed_cpu = 1 if int(saved_config["cpu_enable"]) else 0
         except (ValueError, TypeError):
-            cpu_enable = 1
+            parsed_cpu = 1
+        cpu_enable = parsed_cpu
+        if bool(saved_config.get("cpu_enable_explicit")) or parsed_cpu == 0:
+            cpu_enable_explicit = True
+        else:
+            is_legacy_auto_cpu = True
     else:
         cpu_enable = 1
 
@@ -411,6 +419,7 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
             host = cu.get_primary_lan_ip()
             port = str(eff_wiz_port)
         should_auto_persist = should_save
+        cpu_enable_explicit = True
         if target_gpu_mask and target_gpu_mask.lower() not in ("auto", "default", "none", ""):
             explicit_gpu_mask = target_gpu_mask
             is_manual_override = True
@@ -424,6 +433,7 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
                 "port": port,
                 "root": root_path,
                 "cpu_enable": cpu_enable,
+                "cpu_enable_explicit": True,
             }
             if source_root:
                 conf_data["source_root"] = source_root
@@ -435,56 +445,7 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
             )
             print(f"[OK] Configuration saved to: {saved_file}\n")
 
-    # 4. Auto-persist valid configuration to target config_path if missing/incomplete (respecting wizard decline)
-    if host and root_path and should_auto_persist:
-        write_cfg_path = args.config or cu.get_default_config_path(cu.DEFAULT_WORKER_CONFIG_FILENAME, for_write=True)
-        existing_cfg = cu.load_cluster_config(write_cfg_path) if os.path.isfile(write_cfg_path) else dict(saved_config)
-        # Purge legacy auto-written "gpu_mask": "1" (without gpu_mask_explicit), sentinel values,
-        # or an existing saved override when the operator explicitly passes --gpu-mask auto.
-        cli_requested_auto = args.gpu_mask is not None and str(args.gpu_mask).strip().lower() in (
-            "auto",
-            "none",
-            "default",
-            "",
-        )
-        if "gpu_mask" in existing_cfg and (args.gpu_mask is None or cli_requested_auto):
-            val = str(existing_cfg.get("gpu_mask", "")).strip().lower()
-            is_legacy_one = val == "1" and not bool(existing_cfg.get("gpu_mask_explicit"))
-            if cli_requested_auto or val in ("auto", "none", "default", "") or is_legacy_one:
-                existing_cfg.pop("gpu_mask", None)
-                existing_cfg.pop("gpu_mask_explicit", None)
-                try:
-                    cu.save_cluster_config(
-                        existing_cfg, args.config or None, filename=cu.DEFAULT_WORKER_CONFIG_FILENAME
-                    )
-                except Exception:
-                    pass
-
-        is_missing = not os.path.isfile(read_config_path) and not os.path.isfile(write_cfg_path)
-        is_incomplete = not existing_cfg.get("host") or not existing_cfg.get("root")
-
-        if is_missing or is_incomplete:
-            persist_data = {
-                "host": host,
-                "port": str(port),
-                "root": root_path,
-                "cpu_enable": int(cpu_enable),
-            }
-            if source_root:
-                persist_data["source_root"] = source_root
-            # STRICT INVARIANT: Only persist gpu_mask if explicitly configured with a non-auto override
-            if explicit_gpu_mask is not None:
-                persist_data["gpu_mask"] = explicit_gpu_mask
-                persist_data["gpu_mask_explicit"] = True
-            try:
-                saved_p = cu.save_cluster_config(
-                    persist_data, args.config or None, filename=cu.DEFAULT_WORKER_CONFIG_FILENAME
-                )
-                print(f"[OK] Auto-persisted worker configuration to: {saved_p}")
-            except Exception:
-                pass
-
-    # 5. Pre-Flight Diagnostic 1: Metashape Pro Binary Locator
+    # 4. Pre-Flight Diagnostic 1: Metashape Pro Binary Locator
     ms_exe = cu.find_metashape_path()
     if not ms_exe or not os.path.isfile(ms_exe):
         print("[FATAL ERROR] Agisoft Metashape Pro executable was not found on this system.", file=sys.stderr)
@@ -492,6 +453,7 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
         return 1
 
     # Resolve active GPU mask via Metashape's native enumGPUDevices() (immune to poisoned HKCU Registry & iGPUs)
+    probed_devs: list[dict] = []
     if is_manual_override and explicit_gpu_mask is not None:
         active_gpu_mask = explicit_gpu_mask
         override_src = "via CLI" if args.gpu_mask is not None else "via Config"
@@ -512,6 +474,18 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
             detected_label = f" ({len(detected_gpu_names)} discrete GPU(s) detected)" if detected_gpu_names else ""
             gpu_display_label = f"Auto (Metashape probe fallback){detected_label}"
 
+    # Default discrete-GPU workers to --cpu-enable 0 unless operator explicitly opted in
+    has_discrete_gpu = (is_manual_override and explicit_gpu_mask not in (None, "", "0")) or (
+        not is_manual_override and active_gpu_mask not in (None, "", "0") and bool(probed_devs)
+    )
+    if not cpu_enable_explicit:
+        cpu_enable = 0 if has_discrete_gpu else 1
+        if has_discrete_gpu:
+            print(
+                f"[Hardware] Discrete GPU(s) active (mask={active_gpu_mask}); "
+                "defaulting --cpu-enable 0 for optimal GPU throughput (pass --cpu-enable 1 to override)."
+            )
+
     # Prevent 0-compute zombie workers (gpu_mask == 0 AND cpu_enable == 0)
     if active_gpu_mask == "0" and cpu_enable == 0:
         print(
@@ -520,6 +494,61 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         cpu_enable = 1
+
+    # 5. Auto-persist / migrate worker_config.json after hardware probe so discrete GPUs default cpu_enable=0
+    if host and root_path and should_auto_persist:
+        write_cfg_path = args.config or cu.get_default_config_path(cu.DEFAULT_WORKER_CONFIG_FILENAME, for_write=True)
+        existing_cfg = cu.load_cluster_config(write_cfg_path) if os.path.isfile(write_cfg_path) else dict(saved_config)
+        cfg_dirty = False
+        # Purge legacy auto-written "gpu_mask": "1" (without gpu_mask_explicit), sentinel values,
+        # or an existing saved override when the operator explicitly passes --gpu-mask auto.
+        cli_requested_auto = args.gpu_mask is not None and str(args.gpu_mask).strip().lower() in (
+            "auto",
+            "none",
+            "default",
+            "",
+        )
+        if "gpu_mask" in existing_cfg and (args.gpu_mask is None or cli_requested_auto):
+            val = str(existing_cfg.get("gpu_mask", "")).strip().lower()
+            is_legacy_one = val == "1" and not bool(existing_cfg.get("gpu_mask_explicit"))
+            if cli_requested_auto or val in ("auto", "none", "default", "") or is_legacy_one:
+                existing_cfg.pop("gpu_mask", None)
+                existing_cfg.pop("gpu_mask_explicit", None)
+                cfg_dirty = True
+        if is_legacy_auto_cpu and has_discrete_gpu and existing_cfg.get("cpu_enable") != 0:
+            existing_cfg["cpu_enable"] = 0
+            cfg_dirty = True
+
+        is_missing = not os.path.isfile(read_config_path) and not os.path.isfile(write_cfg_path)
+        is_incomplete = not existing_cfg.get("host") or not existing_cfg.get("root")
+
+        if is_missing or is_incomplete:
+            persist_data = {
+                "host": host,
+                "port": str(port),
+                "root": root_path,
+                "cpu_enable": int(cpu_enable),
+            }
+            if args.cpu_enable is not None:
+                persist_data["cpu_enable_explicit"] = True
+            if source_root:
+                persist_data["source_root"] = source_root
+            # STRICT INVARIANT: Only persist gpu_mask if explicitly configured with a non-auto override
+            if explicit_gpu_mask is not None:
+                persist_data["gpu_mask"] = explicit_gpu_mask
+                persist_data["gpu_mask_explicit"] = True
+            try:
+                saved_p = cu.save_cluster_config(
+                    persist_data, args.config or None, filename=cu.DEFAULT_WORKER_CONFIG_FILENAME
+                )
+                print(f"[OK] Auto-persisted worker configuration to: {saved_p}")
+            except Exception:
+                pass
+        elif cfg_dirty:
+            try:
+                cu.save_cluster_config(existing_cfg, args.config or None, filename=cu.DEFAULT_WORKER_CONFIG_FILENAME)
+            except Exception:
+                pass
 
     try:
         port_num = int(port)

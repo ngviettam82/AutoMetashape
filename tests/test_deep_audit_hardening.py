@@ -678,9 +678,10 @@ class TestCoreAndClusterSafetyHardening(unittest.TestCase):
         ]
         mock_client.batchList.return_value = {
             "batches": [
-                {"batch_id": 10, "state": "inprogress", "paused": True},
+                {"batch_id": 10, "state": "queued", "paused": True},
                 {"batch_id": 20, "state": "inprogress", "paused": False},
                 {"batch_id": 30, "state": "inprogress", "paused": False},
+                {"batch_id": 31, "state": "queued", "paused": False},
                 {"batch_id": 99, "state": "completed"},
             ]
         }
@@ -700,8 +701,10 @@ class TestCoreAndClusterSafetyHardening(unittest.TestCase):
         paused_calls = [c.args for c in mock_client.setBatchPaused.call_args_list]
         self.assertNotIn((10, True), paused_calls)
         self.assertNotIn((10, False), paused_calls)
-        self.assertIn((30, True), paused_calls)
-        self.assertIn((30, False), paused_calls)
+        # Running batches on other workers (#30) stay untouched, while queued batches (#31) are paused/restored
+        self.assertNotIn((30, True), paused_calls)
+        self.assertIn((31, True), paused_calls)
+        self.assertIn((31, False), paused_calls)
 
     def test_cluster_safety_abort_headroom_and_dual_share_model_folder(self) -> None:
         # 1. check_abort_signal rejects mismatched node_name in .abort_pending

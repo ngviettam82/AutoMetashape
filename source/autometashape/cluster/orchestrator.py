@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import errno
 import json
-import math
 import os
 import subprocess
 import sys
@@ -140,6 +139,16 @@ def _has_dense_points(chunk) -> bool:
     return False
 
 
+def _has_chunk_asset(chunk: Any, attr: str) -> bool:
+    """Return True if chunk.<attr> is populated with a real (non-MagicMock) asset."""
+    if chunk is None:
+        return False
+    val = getattr(chunk, attr, None)
+    if val is None or type(val).__module__ == "unittest.mock":
+        return False
+    return True
+
+
 def build_cluster_gradual_selection_tasks(
     max_reproj_error: float = 0.50,
     max_uncertainty: float = 15.0,
@@ -263,7 +272,9 @@ def build_cluster_crop_task(crop_method: str = "gps-square", padding: float | No
             "    min_rx, max_rx, min_ry, max_ry = best_bounds\n"
             "    span_x = max_rx - min_rx\n"
             "    span_y = max_ry - min_ry\n"
-            "    pts = [p for p in chunk.tie_points.points if p.valid] if chunk.tie_points else []\n"
+            "    raw_pts = chunk.tie_points.points if chunk.tie_points else []\n"
+            "    pt_stride = max(1, len(raw_pts) // 50000)\n"
+            "    pts = [p for p in raw_pts[::pt_stride] if p.valid]\n"
             "    if pts:\n"
             "        coords = [Metashape.Vector([p.coord.x / p.coord.w, p.coord.y / p.coord.w, "
             "p.coord.z / p.coord.w]) for p in pts if abs(p.coord.w) > 1e-12]\n"
@@ -318,8 +329,9 @@ def build_cluster_crop_task(crop_method: str = "gps-square", padding: float | No
             "cmeta = getattr(chunk, 'meta', None)\n"
             "icp_locked = (cmeta is not None and '_autometashape_icp_merged_bounds' in cmeta "
             "and str(cmeta['_autometashape_icp_merged_bounds']).strip() == '1')\n"
-            "pts = ([p.coord for p in chunk.tie_points.points if p.valid] "
-            "if (not icp_locked and chunk.tie_points) else [])\n"
+            "raw_pts = chunk.tie_points.points if (not icp_locked and chunk.tie_points) else []\n"
+            "pt_stride = max(1, len(raw_pts) // 50000)\n"
+            "pts = [p.coord for p in raw_pts[::pt_stride] if p.valid]\n"
             "if len(pts) >= 10:\n"
             "    rot = chunk.region.rot\n"
             "    rot_t = rot.t()\n"
@@ -930,13 +942,47 @@ def build_unified_cluster_pipeline_tasks(
     post_align_task: Any = None,
     fallback_lonlat: tuple[float, float] | None = None,
     georef_out: dict[str, Any] | None = None,
+    metashape_mod: Any = None,
+    classify_ground: bool = False,
+    ground_cell_size: float | None = None,
+    ground_max_angle: float | None = None,
+    ground_max_distance: float | None = None,
+    classify_points: bool = False,
+    close_holes: bool = False,
+    smooth_mesh: bool = False,
+    smooth_strength: float = 3.0,
+    decimate_mesh: int | None = None,
+    calibrate_colors: bool = False,
+    remove_lighting: bool = False,
+    delighting_color_mode: bool = False,
+    build_contours: bool = False,
+    contour_interval: float = 1.0,
+    contours_format: str = "shp",
+    pre_align_tasks: list[Any] | None = None,
+    pre_align_stages: list[tuple[str, str, str]] | None = None,
+    point_cloud_filter_task: Any = None,
+    skip_exports: set[str] | None = None,
 ) -> tuple[list, list[tuple[str, str, str]]]:
     """Assembles the complete sequence of photogrammetry pipeline tasks into a single unified batch."""
-    if Metashape is None:
+    eff_ms = metashape_mod if metashape_mod is not None else Metashape
+    if eff_ms is None:
         return [], []
+
+    from autometashape.core.crs_utils import (
+        build_export_format_maps,
+        build_format_model_georef,
+        crs_vertical_unit_to_meters,
+        describe_model_georef,
+        is_georeferenced_crs,
+        select_metric_projection,
+        select_model_target_crs,
+        select_point_cloud_export_crs,
+    )
 
     tasks = []
     stage_info = []
+    eff_skip_exports = set(skip_exports or ())
+    eff_pc_map, eff_tm_map, eff_sh_map = build_export_format_maps(eff_ms)
 
     def get_exp_path(f: str) -> str:
         if export_path_fn:
@@ -945,13 +991,23 @@ def build_unified_cluster_pipeline_tasks(
 
     # 1. Feature Matching & Camera Alignment
     if align_photos:
+        if pre_align_tasks:
+            for idx_pa, pa_task in enumerate(pre_align_tasks):
+                tasks.append(pa_task)
+                st_entry = (
+                    pre_align_stages[idx_pa]
+                    if (pre_align_stages and idx_pa < len(pre_align_stages))
+                    else ("AnalyzeImages", "ingest", "Evaluating Photo Sharpness Quality")
+                )
+                stage_info.append(st_entry)
+
         align_downscale = ALIGN_DOWNSCALE_MAP.get((align_quality or "high").lower(), 1)
         presel_mode_enum = PRESEL_MODE_MAP.get(
             (reference_preselection_mode or "estimated").lower(),
-            Metashape.ReferencePreselectionMode.ReferencePreselectionEstimated,
+            eff_ms.ReferencePreselectionMode.ReferencePreselectionEstimated,
         )
 
-        t_match = Metashape.Tasks.MatchPhotos()
+        t_match = eff_ms.Tasks.MatchPhotos()
         _enable_subdivide(t_match)
         t_match.downscale = align_downscale
         t_match.generic_preselection = True
@@ -966,7 +1022,7 @@ def build_unified_cluster_pipeline_tasks(
         tasks.append(t_match)
         stage_info.append(("MatchPhotos", "match", "GPU Feature Matching"))
 
-        t_align = Metashape.Tasks.AlignCameras()
+        t_align = eff_ms.Tasks.AlignCameras()
         _enable_subdivide(t_align)
         t_align.adaptive_fitting = adaptive_fitting
         tasks.append(t_align)
@@ -996,9 +1052,9 @@ def build_unified_cluster_pipeline_tasks(
         eff_depth_quality = depth_quality or "high"
         depth_downscale = DEPTH_DOWNSCALE_MAP.get(eff_depth_quality.lower(), 2)
         filter_mode_arg = DEPTH_FILTER_MAP.get(
-            (depth_filtering or "moderate").lower(), Metashape.FilterMode.ModerateFiltering
+            (depth_filtering or "moderate").lower(), eff_ms.FilterMode.ModerateFiltering
         )
-        t_d = Metashape.Tasks.BuildDepthMaps()
+        t_d = eff_ms.Tasks.BuildDepthMaps()
         _enable_subdivide(t_d)
         t_d.downscale = depth_downscale
         t_d.filter_mode = filter_mode_arg
@@ -1006,11 +1062,15 @@ def build_unified_cluster_pipeline_tasks(
         tasks.append(t_d)
         stage_info.append(("BuildDepthMaps", "depth", f"GPU MVS Depth Maps ({eff_depth_quality.capitalize()})"))
 
-    # 3. Dense Point Cloud
+    has_pc_asset = build_point_cloud or _has_dense_points(chunk)
+    has_model_asset = build_mesh or _has_chunk_asset(chunk, "model")
+    tasks_ns = getattr(eff_ms, "Tasks", None)
+
+    # 3. Dense Point Cloud & Classification
     if build_point_cloud:
-        t_p = Metashape.Tasks.BuildPointCloud()
+        t_p = eff_ms.Tasks.BuildPointCloud()
         _enable_subdivide(t_p)
-        t_p.source_data = Metashape.DataSource.DepthMapsData
+        t_p.source_data = eff_ms.DataSource.DepthMapsData
         t_p.point_colors = True
         t_p.point_confidence = True
         t_p.uniform_sampling = True
@@ -1019,21 +1079,40 @@ def build_unified_cluster_pipeline_tasks(
         tasks.append(t_p)
         stage_info.append(("BuildPointCloud", "point_cloud", "Generating Dense Point Cloud"))
 
-    # 4. Surface Mesh Model
+    if has_pc_asset:
+        if point_cloud_filter_task is not None:
+            tasks.append(point_cloud_filter_task)
+            stage_info.append(("RunScript", "point_cloud", "Pruning Low-Confidence Dense Points"))
+        cg_cls = getattr(tasks_ns, "ClassifyGroundPoints", None) if tasks_ns is not None else None
+        if classify_ground and cg_cls is not None:
+            t_cg = cg_cls()
+            t_cg.cell_size = float(ground_cell_size if ground_cell_size is not None else 12.0)
+            t_cg.max_angle = float(ground_max_angle if ground_max_angle is not None else 28.0)
+            t_cg.max_distance = float(ground_max_distance if ground_max_distance is not None else 0.3)
+            tasks.append(t_cg)
+            stage_info.append(("ClassifyGroundPoints", "point_cloud", "Classifying Bare-Earth Ground Points"))
+        cp_cls = getattr(tasks_ns, "ClassifyPoints", None) if tasks_ns is not None else None
+        if classify_points and cp_cls is not None:
+            t_cp = cp_cls()
+            _enable_subdivide(t_cp)
+            tasks.append(t_cp)
+            stage_info.append(("ClassifyPoints", "point_cloud", "Classifying Dense Point Cloud Classes"))
+
+    # 4. Surface Mesh Model & Post-Processing
     if build_mesh:
-        surf_enum = SURFACE_TYPE_MAP.get((surface_type or "arbitrary").lower(), Metashape.SurfaceType.Arbitrary)
+        surf_enum = SURFACE_TYPE_MAP.get((surface_type or "arbitrary").lower(), eff_ms.SurfaceType.Arbitrary)
         if custom_faces and custom_faces > 0:
-            face_count_arg = Metashape.FaceCount.CustomFaceCount
+            face_count_arg = eff_ms.FaceCount.CustomFaceCount
             face_count_custom_arg = custom_faces
         else:
-            face_count_arg = Metashape.FaceCount.MediumFaceCount
+            face_count_arg = eff_ms.FaceCount.MediumFaceCount
             face_count_custom_arg = 200000
 
-        t_m = Metashape.Tasks.BuildModel()
+        t_m = eff_ms.Tasks.BuildModel()
         _enable_subdivide(t_m)
         t_m.surface_type = surf_enum
-        t_m.source_data = Metashape.DataSource.DepthMapsData
-        t_m.interpolation = Metashape.Interpolation.EnabledInterpolation
+        t_m.source_data = eff_ms.DataSource.DepthMapsData
+        t_m.interpolation = eff_ms.Interpolation.EnabledInterpolation
         t_m.face_count = face_count_arg
         t_m.face_count_custom = face_count_custom_arg
         t_m.vertex_colors = True
@@ -1042,65 +1121,66 @@ def build_unified_cluster_pipeline_tasks(
         tasks.append(t_m)
         stage_info.append(("BuildModel", "mesh", f"Surface Meshing ({face_count_custom_arg:,} faces)"))
 
-    # 5. Texture Atlas Parameterization & Mosaic Blending
+    if has_model_asset:
+        ch_cls = getattr(tasks_ns, "CloseHoles", None) if tasks_ns is not None else None
+        if close_holes and ch_cls is not None:
+            t_ch = ch_cls()
+            t_ch.level = 30
+            tasks.append(t_ch)
+            stage_info.append(("CloseHoles", "mesh", "Closing Planar Holes on Surface Mesh"))
+        sm_cls = getattr(tasks_ns, "SmoothModel", None) if tasks_ns is not None else None
+        if smooth_mesh and sm_cls is not None:
+            t_sm = sm_cls()
+            t_sm.strength = float(smooth_strength or 3.0)
+            t_sm.fix_borders = True
+            t_sm.preserve_edges = True
+            t_sm.replace_asset = True
+            tasks.append(t_sm)
+            stage_info.append(("SmoothModel", "mesh", "Smoothing Surface Mesh Geometry"))
+        dm_cls = getattr(tasks_ns, "DecimateModel", None) if tasks_ns is not None else None
+        if decimate_mesh and int(decimate_mesh) > 0 and dm_cls is not None:
+            t_dc = dm_cls()
+            t_dc.face_count = int(decimate_mesh)
+            t_dc.replace_asset = True
+            tasks.append(t_dc)
+            stage_info.append(("DecimateModel", "mesh", f"Decimating Surface Mesh ({int(decimate_mesh):,} faces)"))
+
+    # 5. Texture Atlas Parameterization, Mosaic Blending & Radiometry
     if build_texture:
+        cc_cls = getattr(tasks_ns, "CalibrateColors", None) if tasks_ns is not None else None
+        if calibrate_colors and cc_cls is not None:
+            t_cc = cc_cls()
+            t_cc.source_data = eff_ms.DataSource.ModelData
+            t_cc.white_balance = True
+            tasks.append(t_cc)
+            stage_info.append(("CalibrateColors", "texture", "Calibrating Camera White Balance & Exposure"))
+
         eff_pages = texture_pages or 16
 
-        t_uv = Metashape.Tasks.BuildUV()
-        t_uv.mapping_mode = Metashape.MappingMode.GenericMapping
+        t_uv = eff_ms.Tasks.BuildUV()
+        t_uv.mapping_mode = eff_ms.MappingMode.GenericMapping
         t_uv.page_count = eff_pages
         t_uv.texture_size = 8192
         tasks.append(t_uv)
         stage_info.append(("BuildUV", "texture", f"Texture UV Parameterization ({eff_pages} pages)"))
 
-        t_tex = Metashape.Tasks.BuildTexture()
-        t_tex.blending_mode = Metashape.BlendingMode.MosaicBlending
+        t_tex = eff_ms.Tasks.BuildTexture()
+        t_tex.blending_mode = eff_ms.BlendingMode.MosaicBlending
         t_tex.texture_size = 8192
         t_tex.fill_holes = fill_holes
         t_tex.ghosting_filter = ghosting_filter
         tasks.append(t_tex)
         stage_info.append(("BuildTexture", "texture", f"Baking {eff_pages}x 8K Texture Atlas"))
 
-    # 6. LOD 3D Tiled Model
-    if build_tiled_model:
-        t_tl = Metashape.Tasks.BuildTiledModel()
-        _enable_subdivide(t_tl)
-        t_tl.tile_size = tile_size or 256
-        t_tl.source_data = Metashape.DataSource.DepthMapsData
-        t_tl.replace_asset = True
-        tasks.append(t_tl)
-        stage_info.append(("BuildTiledModel", "tiled_model", f"Building 3D Tiled Model ({tile_size}px tiles)"))
+    if has_model_asset:
+        rl_cls = getattr(tasks_ns, "RemoveLighting", None) if tasks_ns is not None else None
+        if remove_lighting and rl_cls is not None:
+            t_rl = rl_cls()
+            t_rl.color_mode = bool(delighting_color_mode)
+            tasks.append(t_rl)
+            stage_info.append(("RemoveLighting", "texture", "Delighting Texture Atlas"))
 
-        tiled_fmt_tuple = TILED_MODEL_FORMAT_MAP.get(
-            (tiled_model_format or "cesium").lower(),
-            (Metashape.TiledModelFormat.TiledModelFormatCesium, "tileset.json"),
-        )
-        tiled_fmt, tiled_ext = tiled_fmt_tuple
-        if tiled_ext == "tileset.json":
-            tiled_dir = os.path.join(output_dir, f"{project_name}_tiled_model")
-            os.makedirs(tiled_dir, exist_ok=True)
-            tiled_out = os.path.join(tiled_dir, "tileset.json")
-        else:
-            tiled_out = os.path.join(output_dir, f"{project_name}_tiled_model{tiled_ext}")
-        t_etl = Metashape.Tasks.ExportTiledModel()
-        t_etl.format = tiled_fmt
-        t_etl.path = get_exp_path(tiled_out)
-        tasks.append(t_etl)
-        stage_info.append(
-            ("ExportTiledModel", "export", f"Exporting 3D Tiled Model ({(tiled_model_format or 'cesium').upper()})")
-        )
-
-    # Geodesy / Projection Setup for DEM & Ortho
-    from autometashape.core.crs_utils import (
-        classify_crs,
-        get_camera_crs,
-        get_marker_crs,
-        is_compound_or_geoid_crs,
-        is_linear_crs,
-    )
-
-    # An empty stub chunk (cameras are ingested later on a worker) reports Metashape's placeholder
-    # "Local Coordinates" CRS, so the survey-derived UTM fallback must replace it.
+    # Geodesy / Projection Setup for DEM, Ortho, Tiled Model & Export
     stub_chunk = False
     if chunk is not None and fallback_utm_epsg is not None:
         stub_cams = getattr(chunk, "cameras", None)
@@ -1109,227 +1189,150 @@ def build_unified_cluster_pipeline_tasks(
         except TypeError:
             stub_chunk = False
 
-    def _build_proj_pair(preserve_vertical: bool) -> tuple[Any, Any]:
-        p_obj = Metashape.OrthoProjection()
-        raw_crs = getattr(chunk, "crs", None) if chunk else None
-        sel_crs = raw_crs
-        if (
-            raw_crs
-            and classify_crs(raw_crs) in ("geographic", "geocentric")
-            and not (preserve_vertical and is_compound_or_geoid_crs(raw_crs))
-        ):
-            cam_crs = get_camera_crs(chunk)
-            marker_crs = get_marker_crs(chunk)
-            try:
-                wgs84 = Metashape.CoordinateSystem("EPSG::4326")
-            except Exception:
-                wgs84 = None
-            cam_kind = classify_crs(cam_crs) if cam_crs is not None else "geographic"
-            lons: list[float] = []
-            lats: list[float] = []
-            if cam_kind != "local":
-                for cam in getattr(chunk, "cameras", None) or []:
-                    ref = getattr(cam, "reference", None)
-                    loc = getattr(ref, "location", None) if ref is not None else None
-                    if loc is None or not getattr(ref, "enabled", True):
-                        continue
-                    pt = loc
-                    if cam_kind in ("projected", "geocentric"):
-                        if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
-                            continue
-                        try:
-                            pt = Metashape.CoordinateSystem.transform(loc, cam_crs, wgs84)
-                        except Exception:
-                            continue
-                        if pt is None:
-                            continue
-                    elif wgs84 is not None and cam_crs is not None and hasattr(Metashape, "CoordinateSystem"):
-                        try:
-                            cand = Metashape.CoordinateSystem.transform(loc, cam_crs, wgs84)
-                            if (
-                                cand is not None
-                                and isinstance(getattr(cand, "x", None), (int, float))
-                                and isinstance(getattr(cand, "y", None), (int, float))
-                            ):
-                                pt = cand
-                        except Exception:
-                            pt = loc
-                    try:
-                        lon, lat = float(pt.x), float(pt.y)
-                    except (AttributeError, TypeError, ValueError):
-                        continue
-                    if (
-                        math.isfinite(lon)
-                        and math.isfinite(lat)
-                        and -180.0 <= lon <= 180.0
-                        and -90.0 <= lat <= 90.0
-                        and (abs(lat) > 0.001 or abs(lon) > 0.001)
-                    ):
-                        lons.append(lon)
-                        lats.append(lat)
-            if not lons:
-                marker_kind = classify_crs(marker_crs) if marker_crs is not None else "geographic"
-                if marker_kind != "local":
-                    for marker in getattr(chunk, "markers", None) or []:
-                        mref = getattr(marker, "reference", None)
-                        mloc = getattr(mref, "location", None) if mref is not None else None
-                        if mloc is None or not getattr(mref, "enabled", True):
-                            continue
-                        pt = mloc
-                        if marker_kind in ("projected", "geocentric"):
-                            if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
-                                continue
-                            try:
-                                pt = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
-                            except Exception:
-                                continue
-                            if pt is None:
-                                continue
-                        elif wgs84 is not None and marker_crs is not None and hasattr(Metashape, "CoordinateSystem"):
-                            try:
-                                cand = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
-                                if (
-                                    cand is not None
-                                    and isinstance(getattr(cand, "x", None), (int, float))
-                                    and isinstance(getattr(cand, "y", None), (int, float))
-                                ):
-                                    pt = cand
-                            except Exception:
-                                pt = mloc
-                        try:
-                            lon, lat = float(pt.x), float(pt.y)
-                        except (AttributeError, TypeError, ValueError):
-                            continue
-                        if (
-                            math.isfinite(lon)
-                            and math.isfinite(lat)
-                            and -180.0 <= lon <= 180.0
-                            and -90.0 <= lat <= 90.0
-                            and (abs(lat) > 0.001 or abs(lon) > 0.001)
-                        ):
-                            lons.append(lon)
-                            lats.append(lat)
-            if not lons:
-                mat = getattr(getattr(chunk, "transform", None), "matrix", None)
-                if mat is not None and wgs84 is not None:
-                    try:
-                        for cam in getattr(chunk, "cameras", None) or []:
-                            if (
-                                getattr(cam, "transform", None)
-                                and getattr(cam, "enabled", True)
-                                and getattr(cam, "center", None) is not None
-                            ):
-                                pt = wgs84.project(mat.mulp(cam.center))
-                                lon, lat = float(pt.x), float(pt.y)
-                                if math.isfinite(lon) and math.isfinite(lat) and abs(lon) <= 180.0 and abs(lat) <= 90.0:
-                                    lons.append(lon)
-                                    lats.append(lat)
-                    except Exception:
-                        pass
-            if lons and lats:
-                lats.sort()
-                med_lat = lats[len(lats) // 2]
-                sin_sum = sum(math.sin(math.radians(v)) for v in lons)
-                cos_sum = sum(math.cos(math.radians(v)) for v in lons)
-                if abs(sin_sum) > 1e-12 or abs(cos_sum) > 1e-12:
-                    mean_lon = math.degrees(math.atan2(sin_sum, cos_sum))
-                    offsets = sorted(((v - mean_lon + 180.0) % 360.0) - 180.0 for v in lons)
-                    med_lon = ((mean_lon + offsets[len(offsets) // 2] + 180.0) % 360.0) - 180.0
-                else:
-                    lons.sort()
-                    med_lon = lons[len(lons) // 2]
-                utm_epsg = _compute_utm_epsg(med_lon, med_lat)
-                try:
-                    sel_crs = Metashape.CoordinateSystem(f"EPSG::{utm_epsg}")
-                except Exception:
-                    sel_crs = raw_crs
-        if (
-            fallback_utm_epsg is not None
-            and not isinstance(fallback_utm_epsg, bool)
-            and (
-                sel_crs is None
-                or (stub_chunk and classify_crs(sel_crs) == "local")
-                or (
-                    classify_crs(sel_crs) in ("geographic", "geocentric")
-                    and not (preserve_vertical and is_compound_or_geoid_crs(sel_crs))
-                )
-            )
-        ):
-            try:
-                epsg_int = int(fallback_utm_epsg)
-                if 32601 <= epsg_int <= 32760:
-                    sel_crs = Metashape.CoordinateSystem(f"EPSG::{epsg_int}")
-            except Exception:
-                pass
-        if sel_crs:
-            try:
-                p_obj.crs = sel_crs
-            except Exception:
-                pass
-        return p_obj, sel_crs
-
-    dem_proj, dem_crs = _build_proj_pair(preserve_vertical=True)
-    proj, target_crs = _build_proj_pair(preserve_vertical=False)
-    ortho_is_metric = target_crs is not None and is_linear_crs(target_crs)
+    dem_proj, dem_crs, _ = select_metric_projection(
+        chunk,
+        asset_label="DEM",
+        metashape_mod=eff_ms,
+        preserve_vertical=True,
+        fallback_utm_epsg=fallback_utm_epsg,
+        stub_chunk=stub_chunk,
+        require_aligned_cameras=False,
+    )
+    proj, target_crs, ortho_is_metric = select_metric_projection(
+        chunk,
+        asset_label="Orthomosaic",
+        metashape_mod=eff_ms,
+        preserve_vertical=False,
+        fallback_utm_epsg=fallback_utm_epsg,
+        stub_chunk=stub_chunk,
+        require_aligned_cameras=False,
+    )
     eff_ortho_res = float(ortho_resolution) if (ortho_resolution and ortho_resolution > 0 and ortho_is_metric) else 0.0
-    raw_chunk_crs = getattr(chunk, "crs", None) if chunk else None
-    pc_export_crs = (
-        target_crs
-        if (
-            target_crs is not None
-            and target_crs is not raw_chunk_crs
-            and (
-                (raw_chunk_crs is None or (stub_chunk and classify_crs(raw_chunk_crs) == "local"))
-                and fallback_utm_epsg is not None
-                or (
-                    raw_chunk_crs is not None
-                    and classify_crs(raw_chunk_crs) in ("geographic", "geocentric")
-                    and not is_compound_or_geoid_crs(raw_chunk_crs)
-                )
-            )
-        )
-        else None
+    pc_export_crs = select_point_cloud_export_crs(
+        chunk,
+        asset_label="Point Cloud",
+        metashape_mod=eff_ms,
+        fallback_utm_epsg=fallback_utm_epsg,
+        stub_chunk=stub_chunk,
+    )
+    model_crs = select_model_target_crs(
+        chunk,
+        metashape_mod=eff_ms,
+        fallback_utm_epsg=fallback_utm_epsg,
+        stub_chunk=stub_chunk,
+        require_aligned_cameras=False,
     )
 
-    model_georef: dict[str, Any] = {}
-    try:
-        from autometashape.core.crs_utils import build_model_export_georef, describe_model_georef
+    # 6. LOD 3D Tiled Model
+    if build_tiled_model:
+        t_tl = eff_ms.Tasks.BuildTiledModel()
+        _enable_subdivide(t_tl)
+        t_tl.tile_size = tile_size or 256
+        t_tl.source_data = eff_ms.DataSource.DepthMapsData
+        t_tl.replace_asset = True
+        tasks.append(t_tl)
+        stage_info.append(("BuildTiledModel", "tiled_model", f"Building 3D Tiled Model ({tile_size}px tiles)"))
 
-        model_georef = build_model_export_georef(
-            chunk, dem_crs, fallback_lonlat=fallback_lonlat, metashape_mod=Metashape
-        )
-    except Exception:
-        model_georef = {}
+    has_tiled_asset = build_tiled_model or _has_chunk_asset(chunk, "tiled_model")
+    if (build_tiled_model or (has_tiled_asset and tiled_model_format)) and "tiled_model" not in eff_skip_exports:
+        if build_tiled_model:
+            tiled_fmt_key = (tiled_model_format or "cesium").lower()
+            default_tm = eff_tm_map.get("cesium", (None, "tileset.json"))
+            tiled_fmt, tiled_ext = eff_tm_map.get(tiled_fmt_key, default_tm)
+            if tiled_ext == "tileset.json":
+                tiled_dir = os.path.join(output_dir, f"{project_name}_tiled_model")
+                os.makedirs(tiled_dir, exist_ok=True)
+                tiled_out = os.path.join(tiled_dir, "tileset.json")
+            else:
+                tiled_out = os.path.join(output_dir, f"{project_name}_tiled_model{tiled_ext}")
+            t_etl = eff_ms.Tasks.ExportTiledModel()
+            t_etl.format = tiled_fmt
+            if tiled_fmt_key == "cesium" and (
+                is_georeferenced_crs(getattr(chunk, "crs", None)) or is_georeferenced_crs(target_crs)
+            ):
+                try:
+                    t_etl.crs = eff_ms.CoordinateSystem("EPSG::4326")
+                except Exception:
+                    pass
+            t_etl.path = get_exp_path(tiled_out)
+            tasks.append(t_etl)
+            stage_info.append(
+                ("ExportTiledModel", "export", f"Exporting 3D Tiled Model ({(tiled_model_format or 'cesium').upper()})")
+            )
 
-    def _georef_model_task(task: Any) -> Any:
-        if model_georef.get("crs") is not None:
-            task.crs = model_georef["crs"]
-            if model_georef.get("shift") is not None:
-                task.shift = model_georef["shift"]
-            if georef_out is not None:
-                georef_out.update(describe_model_georef(model_georef))
+    text_model_georef = build_format_model_georef(
+        chunk, model_crs, "obj", fallback_lonlat=fallback_lonlat, metashape_mod=eff_ms
+    )
+    shifted_model_georef = build_format_model_georef(
+        chunk, model_crs, "glb", fallback_lonlat=fallback_lonlat, metashape_mod=eff_ms
+    )
+
+    def _apply_georef(task: Any, georef_kw: dict[str, Any], with_xml: bool) -> Any:
+        if georef_kw.get("crs") is not None:
+            task.crs = georef_kw["crs"]
+            if georef_kw.get("shift") is not None:
+                task.shift = georef_kw["shift"]
+            if with_xml and hasattr(task, "save_metadata_xml"):
+                task.save_metadata_xml = True
         return task
 
-    # 7. Digital Elevation Model (DEM)
+    # 7. Digital Elevation Model (DEM) & Contours
     if build_dem:
-        dem_source = Metashape.DataSource.PointCloudData if build_point_cloud else Metashape.DataSource.DepthMapsData
-        t_dm = Metashape.Tasks.BuildDem()
+        if has_pc_asset:
+            dem_source = eff_ms.DataSource.PointCloudData
+        elif build_depth_maps or _has_chunk_asset(chunk, "depth_maps"):
+            dem_source = eff_ms.DataSource.DepthMapsData
+        elif has_model_asset:
+            dem_source = eff_ms.DataSource.ModelData
+        else:
+            dem_source = eff_ms.DataSource.DepthMapsData
+        t_dm = eff_ms.Tasks.BuildDem()
         _enable_subdivide(t_dm)
         t_dm.source_data = dem_source
-        t_dm.interpolation = Metashape.Interpolation.EnabledInterpolation
+        t_dm.interpolation = eff_ms.Interpolation.EnabledInterpolation
         t_dm.replace_asset = True
         if dem_crs:
             t_dm.projection = dem_proj
         tasks.append(t_dm)
         stage_info.append(("BuildDem", "dem", "Building Digital Elevation Model (DEM/DSM)"))
 
+    has_dem_asset = build_dem or _has_chunk_asset(chunk, "elevation")
+    if build_contours and has_dem_asset and "contours" not in eff_skip_exports:
+        bc_cls = getattr(tasks_ns, "BuildContours", None) if tasks_ns is not None else None
+        es_cls = getattr(tasks_ns, "ExportShapes", None) if tasks_ns is not None else None
+        if bc_cls is not None and es_cls is not None:
+            vert_crs = dem_crs or (getattr(chunk, "crs", None) if chunk is not None else None)
+            vert_unit_m = crs_vertical_unit_to_meters(vert_crs)
+            eff_c_int = float(contour_interval or 1.0)
+            interval_crs = (eff_c_int / vert_unit_m) if (vert_unit_m > 0.0 and eff_c_int > 0.0) else eff_c_int
+            t_bc = bc_cls()
+            t_bc.source_data = eff_ms.DataSource.ElevationData
+            t_bc.interval = interval_crs
+            t_bc.prevent_intersections = True
+            tasks.append(t_bc)
+            stage_info.append(("BuildContours", "dem", f"Generating Topographic Contours ({eff_c_int}m interval)"))
+
+            default_sh = eff_sh_map.get("shp", (None, ".shp"))
+            sh_fmt, sh_ext = eff_sh_map.get((contours_format or "shp").lower(), default_sh)
+            cnt_out = os.path.join(output_dir, f"{project_name}_contours{sh_ext}")
+            t_es = es_cls()
+            t_es.format = sh_fmt
+            t_es.save_polylines = True
+            t_es.save_elevation = True
+            t_es.save_attributes = True
+            t_es.path = get_exp_path(cnt_out)
+            tasks.append(t_es)
+            stage_info.append(
+                ("ExportShapes", "export", f"Exporting Contour Shapes ({(contours_format or 'shp').upper()})")
+            )
+
     # 8. True Orthomosaic
     if build_orthomosaic:
-        t_om = Metashape.Tasks.BuildOrthomosaic()
+        t_om = eff_ms.Tasks.BuildOrthomosaic()
         _enable_subdivide(t_om)
-        t_om.surface_data = Metashape.DataSource.ElevationData if build_dem else Metashape.DataSource.ModelData
+        t_om.surface_data = eff_ms.DataSource.ElevationData if has_dem_asset else eff_ms.DataSource.ModelData
         t_om.replace_asset = True
-        t_om.blending_mode = Metashape.BlendingMode.MosaicBlending
+        t_om.blending_mode = eff_ms.BlendingMode.MosaicBlending
         t_om.fill_holes = fill_holes
         t_om.ghosting_filter = ghosting_filter
         t_om.cull_faces = ortho_cull_faces
@@ -1353,37 +1356,33 @@ def build_unified_cluster_pipeline_tasks(
     tex_fmt = texture_format if texture_format else "png"
     fmt_lower = tex_fmt.lower()
     if fmt_lower in ("tiff", "tif"):
-        tex_image_fmt = Metashape.ImageFormat.ImageFormatTIFF
+        tex_image_fmt = eff_ms.ImageFormat.ImageFormatTIFF
     elif fmt_lower in ("jpg", "jpeg"):
-        tex_image_fmt = Metashape.ImageFormat.ImageFormatJPEG
+        tex_image_fmt = eff_ms.ImageFormat.ImageFormatJPEG
     else:
-        tex_image_fmt = Metashape.ImageFormat.ImageFormatPNG
+        tex_image_fmt = eff_ms.ImageFormat.ImageFormatPNG
 
-    has_model_asset = build_mesh or (chunk is not None and getattr(chunk, "model", None) is not None)
     has_tex_asset = build_texture or (
-        (not build_mesh)
-        and bool(
-            chunk is not None and getattr(chunk, "model", None) is not None and getattr(chunk.model, "textures", None)
-        )
+        (not build_mesh) and _has_chunk_asset(chunk, "model") and bool(getattr(chunk.model, "textures", None))
     )
-    has_dem_asset = build_dem or (chunk is not None and getattr(chunk, "elevation", None) is not None)
-    has_ortho_asset = build_orthomosaic or (chunk is not None and getattr(chunk, "orthomosaic", None) is not None)
-    has_pc_asset = build_point_cloud or _has_dense_points(chunk)
+    has_ortho_asset = build_orthomosaic or _has_chunk_asset(chunk, "orthomosaic")
+    exported_model_fmts: list[str] = []
 
-    if export_obj and has_model_asset:
-        t_obj = _georef_model_task(Metashape.Tasks.ExportModel())
-        t_obj.format = Metashape.ModelFormat.ModelFormatOBJ
+    if export_obj and has_model_asset and "obj" not in eff_skip_exports:
+        t_obj = _apply_georef(eff_ms.Tasks.ExportModel(), text_model_georef, with_xml=True)
+        t_obj.format = eff_ms.ModelFormat.ModelFormatOBJ
         t_obj.texture_format = tex_image_fmt
         t_obj.save_texture = has_tex_asset
         t_obj.save_normals = True
-        t_obj.save_colors = True
+        t_obj.save_colors = not has_tex_asset
         t_obj.path = get_exp_path(obj_out)
         tasks.append(t_obj)
         stage_info.append(("ExportModel", "export", f"Exporting Wavefront OBJ + {fmt_lower.upper()} Atlas"))
+        exported_model_fmts.append("obj")
 
-    if export_glb and has_model_asset:
-        t_glb = _georef_model_task(Metashape.Tasks.ExportModel())
-        t_glb.format = Metashape.ModelFormat.ModelFormatGLTF
+    if export_glb and has_model_asset and "glb" not in eff_skip_exports:
+        t_glb = _apply_georef(eff_ms.Tasks.ExportModel(), shifted_model_georef, with_xml=False)
+        t_glb.format = eff_ms.ModelFormat.ModelFormatGLTF
         t_glb.save_texture = has_tex_asset
         t_glb.embed_texture = has_tex_asset
         t_glb.save_normals = True
@@ -1391,52 +1390,67 @@ def build_unified_cluster_pipeline_tasks(
         t_glb.path = get_exp_path(glb_out)
         tasks.append(t_glb)
         stage_info.append(("ExportModel", "export", "Exporting Binary glTF (.glb)"))
+        exported_model_fmts.append("glb")
 
-    if export_fbx and has_model_asset:
-        t_fbx = _georef_model_task(Metashape.Tasks.ExportModel())
-        t_fbx.format = Metashape.ModelFormat.ModelFormatFBX
+    if export_fbx and has_model_asset and "fbx" not in eff_skip_exports:
+        t_fbx = _apply_georef(eff_ms.Tasks.ExportModel(), shifted_model_georef, with_xml=False)
+        t_fbx.format = eff_ms.ModelFormat.ModelFormatFBX
         t_fbx.save_texture = has_tex_asset
         t_fbx.save_normals = True
         t_fbx.save_colors = True
         t_fbx.path = get_exp_path(fbx_out)
         tasks.append(t_fbx)
         stage_info.append(("ExportModel", "export", "Exporting Autodesk FBX"))
+        exported_model_fmts.append("fbx")
 
-    if export_ply and has_model_asset:
-        t_ply = _georef_model_task(Metashape.Tasks.ExportModel())
-        t_ply.format = Metashape.ModelFormat.ModelFormatPLY
+    if export_ply and has_model_asset and "ply" not in eff_skip_exports:
+        t_ply = _apply_georef(eff_ms.Tasks.ExportModel(), text_model_georef, with_xml=True)
+        t_ply.format = eff_ms.ModelFormat.ModelFormatPLY
         t_ply.save_normals = True
         t_ply.save_colors = True
         t_ply.path = get_exp_path(ply_out)
         tasks.append(t_ply)
         stage_info.append(("ExportModel", "export", "Exporting Stanford PLY Mesh"))
+        exported_model_fmts.append("ply")
 
-    if export_dxf and has_model_asset:
-        t_dxf = _georef_model_task(Metashape.Tasks.ExportModel())
-        t_dxf.format = Metashape.ModelFormat.ModelFormatDXF
+    if export_dxf and has_model_asset and "dxf" not in eff_skip_exports:
+        t_dxf = _apply_georef(eff_ms.Tasks.ExportModel(), text_model_georef, with_xml=True)
+        t_dxf.format = eff_ms.ModelFormat.ModelFormatDXF
         t_dxf.save_normals = True
         t_dxf.path = get_exp_path(dxf_out)
         tasks.append(t_dxf)
         stage_info.append(("ExportModel", "export", "Exporting AutoCAD DXF Mesh"))
+        exported_model_fmts.append("dxf")
 
-    if export_tie_points:
+    if georef_out is not None and exported_model_fmts:
+        base_g = text_model_georef or shifted_model_georef
+        if base_g.get("crs") is not None:
+            georef_out.update(
+                describe_model_georef(
+                    base_g,
+                    shifted_georef=shifted_model_georef if shifted_model_georef.get("crs") is not None else None,
+                    exported_formats=exported_model_fmts,
+                )
+            )
+
+    if export_tie_points and "tie_points" not in eff_skip_exports:
         tp_out = os.path.join(output_dir, f"{project_name}_tie_points.ply")
-        t_tp = Metashape.Tasks.ExportPointCloud()
+        t_tp = eff_ms.Tasks.ExportPointCloud()
         _enable_subdivide(t_tp)
-        t_tp.format = Metashape.PointCloudFormat.PointCloudFormatPLY
-        t_tp.source_data = Metashape.DataSource.TiePointsData
+        t_tp.format = eff_ms.PointCloudFormat.PointCloudFormatPLY
+        t_tp.source_data = eff_ms.DataSource.TiePointsData
         if pc_export_crs is not None:
             t_tp.crs = pc_export_crs
         t_tp.path = get_exp_path(tp_out)
         tasks.append(t_tp)
         stage_info.append(("ExportPointCloud", "export", "Exporting Sparse Tie Points (PLY)"))
 
-    if export_dem and has_dem_asset:
-        t_dem = Metashape.Tasks.ExportRaster()
-        t_dem.source_data = Metashape.DataSource.ElevationData
-        t_dem.image_format = Metashape.ImageFormat.ImageFormatTIFF
-        comp = Metashape.ImageCompression()
-        comp.tiff_compression = Metashape.ImageCompression.TiffCompression.TiffCompressionLZW
+    if export_dem and has_dem_asset and "dem" not in eff_skip_exports:
+        t_dem = eff_ms.Tasks.ExportRaster()
+        t_dem.source_data = eff_ms.DataSource.ElevationData
+        t_dem.image_format = eff_ms.ImageFormat.ImageFormatTIFF
+        comp = eff_ms.ImageCompression()
+        comp.tiff_compression = eff_ms.ImageCompression.TiffCompression.TiffCompressionLZW
         comp.tiff_big = True
         t_dem.image_compression = comp
         t_dem.save_world = True
@@ -1446,12 +1460,12 @@ def build_unified_cluster_pipeline_tasks(
         tasks.append(t_dem)
         stage_info.append(("ExportRaster", "export", "Exporting GeoTIFF Elevation Model (DEM)"))
 
-    if export_ortho and has_ortho_asset:
-        t_ortho = Metashape.Tasks.ExportRaster()
-        t_ortho.source_data = Metashape.DataSource.OrthomosaicData
-        t_ortho.image_format = Metashape.ImageFormat.ImageFormatTIFF
-        comp = Metashape.ImageCompression()
-        comp.tiff_compression = Metashape.ImageCompression.TiffCompression.TiffCompressionLZW
+    if export_ortho and has_ortho_asset and "ortho" not in eff_skip_exports:
+        t_ortho = eff_ms.Tasks.ExportRaster()
+        t_ortho.source_data = eff_ms.DataSource.OrthomosaicData
+        t_ortho.image_format = eff_ms.ImageFormat.ImageFormatTIFF
+        comp = eff_ms.ImageCompression()
+        comp.tiff_compression = eff_ms.ImageCompression.TiffCompression.TiffCompressionLZW
         comp.tiff_big = True
         t_ortho.image_compression = comp
         t_ortho.save_world = True
@@ -1464,17 +1478,15 @@ def build_unified_cluster_pipeline_tasks(
         tasks.append(t_ortho)
         stage_info.append(("ExportRaster", "export", "Exporting GeoTIFF Orthomosaic"))
 
-    if export_point_cloud and has_pc_asset:
+    if export_point_cloud and has_pc_asset and "point_cloud" not in eff_skip_exports:
         pc_format_ext = point_cloud_format.lower() if point_cloud_format else "laz"
-        pc_fmt, pc_ext = POINT_CLOUD_FORMAT_MAP.get(
-            pc_format_ext,
-            (Metashape.PointCloudFormat.PointCloudFormatLAZ, ".laz") if Metashape is not None else (None, ".laz"),
-        )
+        default_pc = eff_pc_map.get("laz", (None, ".laz"))
+        pc_fmt, pc_ext = eff_pc_map.get(pc_format_ext, default_pc)
         pc_out = os.path.join(output_dir, f"{project_name}_point_cloud{pc_ext}")
-        t_pc = Metashape.Tasks.ExportPointCloud()
+        t_pc = eff_ms.Tasks.ExportPointCloud()
         _enable_subdivide(t_pc)
         t_pc.format = pc_fmt
-        t_pc.source_data = Metashape.DataSource.PointCloudData
+        t_pc.source_data = eff_ms.DataSource.PointCloudData
         t_pc.save_point_color = True
         t_pc.save_point_normal = True
         t_pc.save_point_confidence = True
@@ -1485,14 +1497,24 @@ def build_unified_cluster_pipeline_tasks(
         tasks.append(t_pc)
         stage_info.append(("ExportPointCloud", "export", f"Exporting Dense Point Cloud ({pc_format_ext.upper()})"))
 
-    if export_report:
-        t_rep = Metashape.Tasks.ExportReport()
+    if export_report and "report" not in eff_skip_exports:
+        t_rep = eff_ms.Tasks.ExportReport()
         t_rep.title = report_title or "AutoMetashape Processing & Calibration Report"
         t_rep.path = get_exp_path(rep_out)
         tasks.append(t_rep)
         stage_info.append(("ExportReport", "export", "Exporting Calibration & Quality PDF Report"))
 
     return tasks, stage_info
+
+
+def _validate_centralized_multi_chunk(multi_chunk: Any) -> None:
+    """Reject multi-chunk mode in centralized execution since tasks target a single chunk key."""
+    mc_norm = str(multi_chunk or "disable").strip().lower()
+    if mc_norm not in ("", "none", "disable", "false", "0"):
+        raise ValueError(
+            f"Centralized multi-worker mode does not support --multi-chunk={multi_chunk!r} "
+            "(disable multi-chunk splitting or use independent worker mode)."
+        )
 
 
 def build_centralized_cluster_batch_tasks(
@@ -1561,6 +1583,37 @@ def build_centralized_cluster_batch_tasks(
     survey_physics: dict[str, Any] | None = None,
     pro_plan: dict[str, Any] | None = None,
     metashape_mod: Any = None,
+    multi_chunk: str = "disable",
+    crs: str = "",
+    photo_layout: str = "auto",
+    detect_markers: bool = False,
+    target_type: str = "circular12",
+    marker_tolerance: int = 50,
+    import_reference: str = "",
+    reference_columns: str = "",
+    reference_delimiter: str = "",
+    reference_skip_rows: int = 0,
+    reference_crs: str = "",
+    create_markers: bool = False,
+    filter_point_confidence: int | None = None,
+    classify_ground: bool = False,
+    ground_cell_size: float | None = None,
+    ground_max_angle: float | None = None,
+    ground_max_distance: float | None = None,
+    classify_points: bool = False,
+    close_holes: bool = False,
+    smooth_mesh: bool = False,
+    smooth_strength: float = 3.0,
+    decimate_mesh: int | None = None,
+    calibrate_colors: bool = False,
+    remove_lighting: bool = False,
+    delighting_color_mode: bool = False,
+    rebake_texture: bool = False,
+    build_contours: bool = False,
+    contour_interval: float = 1.0,
+    contours_format: str = "shp",
+    skip_exports: set[str] | None = None,
+    **_extra: Any,
 ) -> tuple[list, list[tuple[str, str, str]], str]:
     """Assemble a complete multi-worker subdivided centralized ``Metashape.NetworkTask`` chain.
 
@@ -1568,26 +1621,45 @@ def build_centralized_cluster_batch_tasks(
     ``NetworkTask`` steps so all cluster workers cooperate on compute stages and automatically
     overlap queued batches during single-node texturing/export steps.
     """
+    _validate_centralized_multi_chunk(multi_chunk)
     eff_ms = metashape_mod if metashape_mod is not None else Metashape
     eff_status = status_file or os.path.join(output_dir, "_autometashape_status.json")
     if eff_ms is None:
         return [], [], eff_status
 
+    from autometashape.core.crs_utils import is_georeferenced_crs
+
     rolling_shutter_explicit = rolling_shutter is not None
     eff_physics = survey_physics
     eff_plan = pro_plan
-    if (preset or "pro").lower() in ("pro", "building") and eff_plan is None:
+    chunk_has_georef = chunk is not None and is_georeferenced_crs(getattr(chunk, "crs", None))
+    if eff_physics is None and (not chunk_has_georef) and images_dir and os.path.isdir(images_dir):
         try:
-            from autometashape.core.telemetry import analyze_survey_physics, derive_pro_photogrammetry_plan
+            from autometashape.core.telemetry import analyze_survey_physics
 
-            if eff_physics is None and images_dir and os.path.isdir(images_dir):
-                eff_physics = (
-                    analyze_survey_physics(images_dir, output_dir=output_dir, exclude_folders=exclude_folders)
-                    if exclude_folders
-                    else analyze_survey_physics(images_dir, output_dir=output_dir)
+            eff_physics = (
+                analyze_survey_physics(
+                    images_dir,
+                    output_dir=output_dir,
+                    exclude_folders=exclude_folders,
+                    include_radiometry=False,
+                    include_overlap=False,
                 )
-            if isinstance(eff_physics, dict):
-                eff_plan = derive_pro_photogrammetry_plan(eff_physics)
+                if exclude_folders
+                else analyze_survey_physics(
+                    images_dir,
+                    output_dir=output_dir,
+                    include_radiometry=False,
+                    include_overlap=False,
+                )
+            )
+        except Exception:
+            pass
+    if (preset or "pro").lower() in ("pro", "building") and eff_plan is None and isinstance(eff_physics, dict):
+        try:
+            from autometashape.core.telemetry import derive_pro_photogrammetry_plan
+
+            eff_plan = derive_pro_photogrammetry_plan(eff_physics)
         except Exception:
             pass
 
@@ -1605,18 +1677,24 @@ def build_centralized_cluster_batch_tasks(
     eff_depth_filter = (
         depth_filtering if depth_filtering is not None else str(plan_dict.get("depth_filtering", "moderate"))
     )
+    eff_surface_type = (
+        "heightfield"
+        if surface_type == "arbitrary" and plan_dict.get("surface_type") == "heightfield"
+        else surface_type
+    )
     eff_rs = bool(rolling_shutter) if rolling_shutter_explicit else bool(plan_dict.get("rolling_shutter", True))
     eff_crop = crop_method if crop_method is not None else str(plan_dict.get("crop_method", "gps-square"))
     eff_faces = custom_faces if custom_faces is not None else int(plan_dict.get("custom_faces", 2000000))
     eff_pages = texture_pages if texture_pages is not None else int(plan_dict.get("texture_pages", 16))
-    eff_build_dem = bool(export_dem) if build_dem is None else bool(build_dem)
+    eff_build_dem = bool(export_dem or build_contours) if build_dem is None else bool(build_dem or build_contours)
     if build_orthomosaic is not None:
         eff_build_ortho = bool(build_orthomosaic)
     elif "build_orthomosaic" in plan_dict:
         eff_build_ortho = bool(plan_dict["build_orthomosaic"])
     else:
         eff_build_ortho = bool(export_ortho)
-    eff_build_pc = bool(export_point_cloud) if build_point_cloud is None else bool(build_point_cloud)
+    eff_pc_extra = bool(classify_ground or classify_points or (filter_point_confidence and filter_point_confidence > 0))
+    eff_build_pc = bool(export_point_cloud or eff_pc_extra) if build_point_cloud is None else bool(build_point_cloud)
 
     fallback_utm_epsg = None
     if isinstance(eff_physics, dict) and eff_physics.get("utm_epsg") is not None:
@@ -1643,6 +1721,9 @@ def build_centralized_cluster_batch_tasks(
     rel_images = (relpath_under(images_dir, norm_net, case_insensitive=True) if norm_net else None) or ""
     rel_output = (relpath_under(output_dir, norm_net, case_insensitive=True) if norm_net else None) or ""
     rel_status = (relpath_under(eff_status, norm_net, case_insensitive=True) if norm_net else None) or ""
+    rel_reference = (
+        relpath_under(import_reference, norm_net, case_insensitive=True) if (norm_net and import_reference) else None
+    ) or ""
     explicit_src_rel = (
         source_rel.strip().replace("\\", "/") if isinstance(source_rel, str) and source_rel.strip() else ""
     )
@@ -1664,20 +1745,67 @@ def build_centralized_cluster_batch_tasks(
         "source_rel": eff_source_rel,
     }
 
+    tasks_ns_c = getattr(eff_ms, "Tasks", None)
+    has_analyze_task = tasks_ns_c is not None and hasattr(tasks_ns_c, "AnalyzeImages")
+    use_native_analyze = bool(
+        needs_ingest
+        and needs_match_align
+        and (not disable_quality_filter)
+        and float(min_quality or 0.0) > 0.0
+        and has_analyze_task
+    )
+
     ingest_rs = None
+    pre_align_tasks: list[Any] | None = None
+    pre_align_stages: list[tuple[str, str, str]] | None = None
     if needs_ingest:
         ingest_payload = {
             **common_payload,
             "exclude_folders": exclude_folders,
             "min_quality": min_quality,
             "disable_quality_filter": disable_quality_filter,
+            "defer_quality_filter": use_native_analyze,
             "rolling_shutter": eff_rs,
             "rolling_shutter_explicit": rolling_shutter_explicit,
             "alignment_hygiene": alignment_hygiene,
+            "crs": crs,
+            "photo_layout": photo_layout,
+            "detect_markers": detect_markers,
+            "target_type": target_type,
+            "marker_tolerance": marker_tolerance,
+            "import_reference": import_reference,
+            "rel_reference": rel_reference,
+            "reference_columns": reference_columns,
+            "reference_delimiter": reference_delimiter,
+            "reference_skip_rows": reference_skip_rows,
+            "reference_crs": reference_crs,
+            "create_markers": create_markers,
         }
         ingest_rs = _build_repo_stage_runscript_task(
             "run_centralized_ingest_stage",
             ingest_payload,
+            gpu_support=False,
+            metashape_mod=eff_ms,
+        )
+        if use_native_analyze:
+            t_ai = tasks_ns_c.AnalyzeImages()
+            qf_rs = _build_repo_stage_runscript_task(
+                "run_centralized_quality_filter_stage",
+                {**common_payload, "min_quality": min_quality},
+                gpu_support=False,
+                metashape_mod=eff_ms,
+            )
+            pre_align_tasks = [t_ai, qf_rs]
+            pre_align_stages = [
+                ("AnalyzeImages", "ingest", "Evaluating Photo Sharpness Quality"),
+                ("RunScript", "ingest", "Applying Sharpness Quality Cutoff"),
+            ]
+
+    pc_filter_rs = None
+    if filter_point_confidence is not None and int(filter_point_confidence) > 0:
+        pc_filter_rs = _build_repo_stage_runscript_task(
+            "run_centralized_point_cloud_filter_stage",
+            {**common_payload, "min_confidence": int(filter_point_confidence)},
             gpu_support=False,
             metashape_mod=eff_ms,
         )
@@ -1736,9 +1864,9 @@ def build_centralized_cluster_batch_tasks(
         build_point_cloud=eff_build_pc,
         points_spacing=points_spacing,
         build_mesh=build_mesh,
-        surface_type=surface_type,
+        surface_type=eff_surface_type,
         custom_faces=eff_faces,
-        build_texture=build_texture,
+        build_texture=build_texture or bool(rebake_texture),
         texture_pages=eff_pages,
         fill_holes=fill_holes,
         ghosting_filter=ghosting_filter,
@@ -1768,6 +1896,26 @@ def build_centralized_cluster_batch_tasks(
         post_align_task=(post_align_rs if needs_match_align else None),
         fallback_lonlat=fallback_lonlat,
         georef_out=model_georef_info,
+        metashape_mod=eff_ms,
+        classify_ground=classify_ground,
+        ground_cell_size=ground_cell_size,
+        ground_max_angle=ground_max_angle,
+        ground_max_distance=ground_max_distance,
+        classify_points=classify_points,
+        close_holes=close_holes,
+        smooth_mesh=smooth_mesh,
+        smooth_strength=smooth_strength,
+        decimate_mesh=decimate_mesh,
+        calibrate_colors=calibrate_colors,
+        remove_lighting=remove_lighting,
+        delighting_color_mode=delighting_color_mode,
+        build_contours=build_contours,
+        contour_interval=contour_interval,
+        contours_format=contours_format,
+        pre_align_tasks=pre_align_tasks,
+        pre_align_stages=pre_align_stages,
+        point_cloud_filter_task=pc_filter_rs,
+        skip_exports=skip_exports,
     )
 
     if not needs_match_align and post_align_rs is not None:
@@ -1787,6 +1935,9 @@ def build_centralized_cluster_batch_tasks(
     if not combined_raw:
         return [], [], eff_status
 
+    exported_fmts_list = (
+        list(model_georef_info["formats"].keys()) if isinstance(model_georef_info.get("formats"), dict) else None
+    )
     finalize_rs = _build_repo_stage_runscript_task(
         "run_centralized_finalize_stage",
         {
@@ -1798,6 +1949,7 @@ def build_centralized_cluster_batch_tasks(
             "rel_output": rel_output,
             "project_name": project_name,
             "model_georef": model_georef_info,
+            "exported_formats": exported_fmts_list,
         },
         gpu_support=False,
         metashape_mod=eff_ms,
@@ -1856,14 +2008,25 @@ def materialize_and_build_centralized_batch_tasks(
     build_texture: bool = True,
     build_dem: bool | None = None,
     build_orthomosaic: bool | None = None,
+    build_tiled_model: bool = False,
+    tiled_model_format: str = "cesium",
+    export_obj: bool = True,
+    export_glb: bool = False,
+    export_fbx: bool = False,
+    export_ply: bool = False,
+    export_dxf: bool = False,
+    export_tie_points: bool = False,
     export_dem: bool = False,
     export_ortho: bool = True,
     export_point_cloud: bool = False,
+    point_cloud_format: str = "laz",
+    export_report: bool = False,
     align_photos: bool = True,
     metashape_mod: Any = None,
     **kwargs: Any,
 ) -> tuple[list, list[tuple[str, str, str]], str]:
     """Materialize stub or inspect checkpoint ``.psx``, build centralized tasks, and clear lock."""
+    _validate_centralized_multi_chunk(kwargs.get("multi_chunk", "disable"))
     eff_ms = metashape_mod if metashape_mod is not None else Metashape
     eff_status = kwargs.get("status_file") or os.path.join(output_dir, "_autometashape_status.json")
     if eff_ms is None:
@@ -1872,6 +2035,7 @@ def materialize_and_build_centralized_batch_tasks(
     import shutil
 
     from autometashape.cluster.staging import get_psx_files_dir
+    from autometashape.core.crs_utils import build_export_format_maps
     from autometashape.core.pipeline import (
         _get_chunk_meta,
         _get_model_texture_page_count,
@@ -1880,79 +2044,231 @@ def materialize_and_build_centralized_batch_tasks(
         resolve_checkpoint_chunk,
     )
 
+    def _chunk_op_done(ch_obj: Any, flag_key: str) -> bool:
+        return _get_chunk_meta(ch_obj, flag_key) == "1"
+
+    def _materialize_fresh_psx(active_doc: Any) -> tuple[Any, Any]:
+        files_dir = get_psx_files_dir(psx_path)
+        if os.path.isdir(files_dir):
+            shutil.rmtree(files_dir, ignore_errors=True)
+        if os.path.isfile(psx_path):
+            try:
+                os.remove(psx_path)
+            except OSError:
+                pass
+        fresh_chunk = active_doc.addChunk()
+        fresh_chunk.label = "Production_Reconstruction"
+        print(f"  [MATERIALIZE] Saving centralized project stub to shared disk: {psx_path}...", flush=True)
+        active_doc.save(psx_path)
+        if not os.path.isfile(psx_path):
+            raise IOError(
+                f"[FATAL ERROR] Project file was not created on disk: {psx_path}. "
+                "Aborting dispatch to protect workers from missing-file crashes."
+            )
+        chunks_list = list(getattr(active_doc, "chunks", None) or [])
+        live = getattr(active_doc, "chunk", None) or (chunks_list[0] if chunks_list else fresh_chunk)
+        return active_doc, live
+
     doc = eff_ms.Document()
     try:
         needs_ingest = True
         needs_match_align = bool(align_photos)
         needs_post_align = bool(align_photos)
         u_depth = bool(build_depth_maps)
-        eff_req_pc = bool(export_point_cloud) if build_point_cloud is None else bool(build_point_cloud)
+        req_pc_post = bool(
+            kwargs.get("classify_ground")
+            or kwargs.get("classify_points")
+            or (kwargs.get("filter_point_confidence") and int(kwargs["filter_point_confidence"]) > 0)
+        )
+        eff_req_pc = bool(export_point_cloud or req_pc_post) if build_point_cloud is None else bool(build_point_cloud)
         u_pc = build_point_cloud
         u_mesh = bool(build_mesh)
-        u_tex = bool(build_texture)
-        eff_req_dem = bool(export_dem) if build_dem is None else bool(build_dem)
+        u_tex = bool(build_texture or kwargs.get("rebake_texture"))
+        u_tiled = bool(build_tiled_model)
+        eff_req_dem = (
+            bool(export_dem or kwargs.get("build_contours"))
+            if build_dem is None
+            else bool(build_dem or kwargs.get("build_contours"))
+        )
         u_dem = build_dem
         u_ortho = build_orthomosaic
+        skip_exports: set[str] = set()
 
+        opened_valid_resume = False
         if resume and os.path.isfile(psx_path):
             print(f"\n[CHECKPOINT] Verifying existing centralized project archive: {psx_path}...", flush=True)
             try:
-                doc.open(psx_path, read_only=True, ignore_lock=True)
-            except TypeError:
-                doc.open(psx_path)
-            live_chunk, aligned_count, can_resume = resolve_checkpoint_chunk(doc)
-            if live_chunk is None:
-                chunks_list = getattr(doc, "chunks", None) or []
-                live_chunk = getattr(doc, "chunk", None) or (chunks_list[0] if chunks_list else doc.addChunk())
-            print(
-                f"[OK] Checkpoint verified with {len(getattr(doc, 'chunks', []) or [])} chunk(s), "
-                f"{aligned_count} aligned cameras.",
-                flush=True,
-            )
+                try:
+                    doc.open(psx_path, read_only=True, ignore_lock=True)
+                except TypeError:
+                    doc.open(psx_path)
+                chunks_all = list(getattr(doc, "chunks", None) or [])
+                orphan_icp = [c for c in chunks_all if str(getattr(c, "label", "") or "").startswith("_ICP_")]
+                if orphan_icp and hasattr(doc, "remove"):
+                    try:
+                        doc.remove(orphan_icp)
+                        chunks_all = list(getattr(doc, "chunks", None) or [])
+                    except Exception:
+                        pass
+                live_chunk, aligned_count, can_resume = resolve_checkpoint_chunk(doc)
+                if live_chunk is None:
+                    if not chunks_all:
+                        try:
+                            doc.clear()
+                        except Exception:
+                            pass
+                        doc = eff_ms.Document()
+                        doc, live_chunk = _materialize_fresh_psx(doc)
+                        can_resume = False
+                        aligned_count = 0
+                    else:
+                        live_chunk = getattr(doc, "chunk", None) or chunks_all[0]
+                opened_valid_resume = True
+            except Exception as exc_open:
+                print(
+                    f"  [Resume Guard] Failed to open existing centralized archive '{psx_path}' ({exc_open}); "
+                    "re-initializing cleanly.",
+                    flush=True,
+                )
+                try:
+                    doc.clear()
+                except Exception:
+                    pass
+                doc = eff_ms.Document()
+                doc, live_chunk = _materialize_fresh_psx(doc)
+                can_resume = False
+                aligned_count = 0
+
+            if opened_valid_resume:
+                print(
+                    f"[OK] Checkpoint verified with {len(getattr(doc, 'chunks', []) or [])} chunk(s), "
+                    f"{aligned_count} aligned cameras.",
+                    flush=True,
+                )
             cams = list(getattr(live_chunk, "cameras", None) or [])
-            needs_ingest = len(cams) == 0
+            ingest_done = _chunk_op_done(live_chunk, "_autometashape_ingest_finalized")
+            needs_ingest = len(cams) == 0 or (not can_resume and not ingest_done)
             if can_resume:
                 needs_match_align = False
-                align_fin = _get_chunk_meta(live_chunk, "_autometashape_alignment_finalized") == "1"
+                align_fin = _chunk_op_done(live_chunk, "_autometashape_alignment_finalized")
                 needs_post_align = not align_fin
                 has_depth, _ = _has_complete_depth_maps(live_chunk)
                 has_pc = _has_dense_points(live_chunk)
                 has_mesh = _has_valid_mesh(live_chunk)
                 target_pages = texture_pages if texture_pages is not None else 16
                 baked_pages = _get_model_texture_page_count(getattr(live_chunk, "model", None))
-                has_tex = has_mesh and (baked_pages == target_pages)
+                has_tex = has_mesh and (baked_pages == target_pages) and not bool(kwargs.get("rebake_texture"))
                 has_dem_asset = getattr(live_chunk, "elevation", None) is not None
                 has_ortho_asset = getattr(live_chunk, "orthomosaic", None) is not None
+                has_tiled_asset = getattr(live_chunk, "tiled_model", None) is not None
 
                 u_depth = bool(build_depth_maps) and not has_depth
                 u_pc = bool(eff_req_pc and not has_pc)
                 u_mesh = bool(build_mesh) and not has_mesh
-                u_tex = bool(build_texture) and (bool(build_mesh) or has_mesh) and not has_tex
+                u_tex = (
+                    bool(build_texture or kwargs.get("rebake_texture"))
+                    and (bool(build_mesh) or has_mesh)
+                    and not has_tex
+                )
+                u_tiled = bool(build_tiled_model) and not has_tiled_asset
                 u_dem = bool(eff_req_dem and not has_dem_asset)
                 if build_orthomosaic is not None:
                     u_ortho = bool(build_orthomosaic) and not has_ortho_asset
                 elif has_ortho_asset:
                     u_ortho = False
-        else:
-            files_dir = get_psx_files_dir(psx_path)
-            if os.path.isdir(files_dir):
-                shutil.rmtree(files_dir, ignore_errors=True)
-            if os.path.isfile(psx_path):
-                try:
-                    os.remove(psx_path)
-                except OSError:
-                    pass
-            chunk = doc.addChunk()
-            chunk.label = "Production_Reconstruction"
-            print(f"  [MATERIALIZE] Saving centralized project stub to shared disk: {psx_path}...", flush=True)
-            doc.save(psx_path)
-            if not os.path.isfile(psx_path):
-                raise IOError(
-                    f"[FATAL ERROR] Project file was not created on disk: {psx_path}. "
-                    "Aborting dispatch to protect workers from missing-file crashes."
+
+                pending_mesh_post = bool(
+                    (kwargs.get("close_holes") and not _chunk_op_done(live_chunk, "_autometashape_done_close_holes"))
+                    or (kwargs.get("smooth_mesh") and not _chunk_op_done(live_chunk, "_autometashape_done_smooth_mesh"))
+                    or (
+                        kwargs.get("decimate_mesh")
+                        and int(kwargs["decimate_mesh"]) > 0
+                        and not _chunk_op_done(live_chunk, "_autometashape_done_decimate_mesh")
+                    )
+                    or (
+                        kwargs.get("remove_lighting")
+                        and not _chunk_op_done(live_chunk, "_autometashape_done_remove_lighting")
+                    )
                 )
-            chunks_list = getattr(doc, "chunks", None) or []
-            live_chunk = getattr(doc, "chunk", None) or (chunks_list[0] if chunks_list else chunk)
+                pending_pc_post = bool(
+                    (
+                        kwargs.get("filter_point_confidence")
+                        and int(kwargs["filter_point_confidence"]) > 0
+                        and not _chunk_op_done(live_chunk, "_autometashape_done_pc_conf")
+                    )
+                    or (
+                        kwargs.get("classify_ground")
+                        and not _chunk_op_done(live_chunk, "_autometashape_done_classify_ground")
+                    )
+                    or (
+                        kwargs.get("classify_points")
+                        and not _chunk_op_done(live_chunk, "_autometashape_done_classify_points")
+                    )
+                )
+
+                # Skip re-exporting deliverables already verified intact when their source assets are unchanged
+                if output_dir and os.path.isdir(output_dir):
+                    try:
+                        from autometashape.core.verification import (
+                            verify_geotiff,
+                            verify_glb_model,
+                            verify_obj_model,
+                            verify_pdf_report,
+                            verify_point_cloud,
+                            verify_tiled_model,
+                        )
+
+                        if has_mesh and (not u_mesh) and (not u_tex) and (not pending_mesh_post):
+                            if export_obj and verify_obj_model(os.path.join(output_dir, f"{project_name}.obj"))[0]:
+                                skip_exports.add("obj")
+                            if export_glb and verify_glb_model(os.path.join(output_dir, f"{project_name}.glb"))[0]:
+                                skip_exports.add("glb")
+                            for fk, fname in (
+                                ("fbx", f"{project_name}.fbx") if export_fbx else ("", ""),
+                                ("ply", f"{project_name}_mesh.ply") if export_ply else ("", ""),
+                                ("dxf", f"{project_name}.dxf") if export_dxf else ("", ""),
+                            ):
+                                if fk:
+                                    fp = os.path.join(output_dir, fname)
+                                    if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                                        skip_exports.add(fk)
+                        if export_dem and has_dem_asset and (not u_dem):
+                            if verify_geotiff(
+                                os.path.join(output_dir, f"{project_name}_dem.tif"), require_spatial=False
+                            )[0]:
+                                skip_exports.add("dem")
+                        if export_ortho and has_ortho_asset and (not u_ortho):
+                            if verify_geotiff(
+                                os.path.join(output_dir, f"{project_name}_orthomosaic.tif"), require_spatial=False
+                            )[0]:
+                                skip_exports.add("ortho")
+                        if export_point_cloud and has_pc and (not u_pc) and (not pending_pc_post):
+                            eff_pc_map, _, _ = build_export_format_maps(eff_ms)
+                            _, pc_ext_v = eff_pc_map.get(
+                                (point_cloud_format or "laz").lower(), eff_pc_map.get("laz", (None, ".laz"))
+                            )
+                            if verify_point_cloud(os.path.join(output_dir, f"{project_name}_point_cloud{pc_ext_v}"))[0]:
+                                skip_exports.add("point_cloud")
+                        if build_tiled_model and has_tiled_asset and (not u_tiled):
+                            _, eff_tm_map, _ = build_export_format_maps(eff_ms)
+                            _, tm_ext_v = eff_tm_map.get(
+                                (tiled_model_format or "cesium").lower(),
+                                eff_tm_map.get("cesium", (None, "tileset.json")),
+                            )
+                            tm_path_v = (
+                                os.path.join(output_dir, f"{project_name}_tiled_model", "tileset.json")
+                                if tm_ext_v == "tileset.json"
+                                else os.path.join(output_dir, f"{project_name}_tiled_model{tm_ext_v}")
+                            )
+                            if verify_tiled_model(tm_path_v)[0]:
+                                skip_exports.add("tiled_model")
+                        if export_report and (not needs_match_align) and (not u_depth) and (not u_mesh) and (not u_tex):
+                            if verify_pdf_report(os.path.join(output_dir, f"{project_name}_report.pdf"))[0]:
+                                skip_exports.add("report")
+                    except Exception:
+                        pass
+        else:
+            doc, live_chunk = _materialize_fresh_psx(doc)
 
         return build_centralized_cluster_batch_tasks(
             chunk=live_chunk,
@@ -1971,13 +2287,24 @@ def materialize_and_build_centralized_batch_tasks(
             build_texture=u_tex,
             build_dem=u_dem,
             build_orthomosaic=u_ortho,
+            build_tiled_model=u_tiled,
+            tiled_model_format=tiled_model_format,
+            export_obj=export_obj,
+            export_glb=export_glb,
+            export_fbx=export_fbx,
+            export_ply=export_ply,
+            export_dxf=export_dxf,
+            export_tie_points=export_tie_points,
             export_dem=export_dem,
             export_ortho=export_ortho,
             export_point_cloud=export_point_cloud,
+            point_cloud_format=point_cloud_format,
+            export_report=export_report,
             needs_ingest=needs_ingest,
             needs_match_align=needs_match_align,
             needs_post_align=needs_post_align,
             metashape_mod=eff_ms,
+            skip_exports=skip_exports,
             **kwargs,
         )
     finally:

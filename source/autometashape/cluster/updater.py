@@ -32,7 +32,7 @@ from autometashape.cluster.hardware import (
     is_healthy_online_worker,
     normalize_rpc_list_response,
 )
-from autometashape.cluster.orchestrator import _safe_abort_batch
+from autometashape.cluster.orchestrator import _safe_abort_batch, clear_stale_project_lock
 
 DEFAULT_REPO_ARCHIVE_URL = "https://github.com/ngviettam82/AutoMetashape/archive/refs/heads/main.zip"
 CLUSTER_MAINTENANCE_REL_PATH = ".cluster/maintenance.psx"
@@ -240,92 +240,127 @@ def mirror_directory_with_prune(
     src_root_real = _safe_norm_realpath(src_dir)
     seen_src: set[str] = {src_root_real}
 
-    # 1. Walk src_dir and copy/overwrite files (skipping protected top-level dirs, cycles, & junctions)
-    for root, dirs, files in os.walk(src_dir):
-        at_src_top = os.path.normcase(os.path.abspath(root)) == os.path.normcase(os.path.abspath(src_dir))
-        cur_src_real = _safe_norm_realpath(root)
-        kept_src_dirs: list[str] = []
-        for d in sorted(dirs):
-            if at_src_top and d.lower() in protected_dirs_lower:
-                continue
-            d_path = os.path.join(root, d)
-            if _is_safe_real_subdir(cur_src_real, src_root_real, d, d_path, seen_src):
-                kept_src_dirs.append(d)
-        dirs[:] = kept_src_dirs
-        for f in files:
-            if f.lower() in protected_signals_lower:
-                continue
-            src_file = os.path.join(root, f)
-            if os.path.islink(src_file):
-                continue
-            rel = os.path.relpath(src_file, src_dir)
-            parts = rel.replace("\\", "/").split("/")
-            if parts and parts[0].lower() in protected_dirs_lower:
-                continue
-            src_rel_files_norm.add(os.path.normcase(rel))
-            rel_dir = os.path.dirname(rel)
-            target_dir = _ensure_safe_dest_dir(dest_dir, dst_root_real, rel_dir)
-            dst_file = os.path.join(target_dir, os.path.basename(rel))
-            if os.path.islink(dst_file):
-                _unlink_link_or_junction(dst_file)
-            elif os.path.isdir(dst_file):
-                target_dir_real = _safe_norm_realpath(target_dir)
-                expected_df_real = _norm_resolved_path(os.path.join(target_dir_real, os.path.basename(rel)))
-                _rmtree_safe_local(dst_file, dst_root_real, expected_real=expected_df_real)
-            # Never overwrite machine-local config if it already exists
-            if f.lower() in protected_lower and os.path.isfile(dst_file):
-                continue
-            _copy2_with_retry(src_file, dst_file)
-            copied += 1
+    backup_dir = tempfile.mkdtemp(prefix=".mirror_backup_")
+    backed_up: list[tuple[str, str]] = []
+    created_new: list[str] = []
+    backup_seq = 0
 
-    # 2. Walk dest_dir top-down with canonical containment/cycle guards, pruning obsolete files & empty dirs
-    seen_dst: set[str] = {dst_root_real}
-    visited_prune_dirs: list[str] = []
+    def _backup_existing_file(path: str) -> None:
+        nonlocal backup_seq
+        if os.path.isfile(path) and not os.path.islink(path):
+            bak_path = os.path.join(backup_dir, f"bak_{backup_seq}")
+            backup_seq += 1
+            shutil.copy2(path, bak_path)
+            backed_up.append((bak_path, path))
 
-    for root, dirs, files in os.walk(dest_dir, topdown=True):
-        at_dst_top = os.path.normcase(os.path.abspath(root)) == os.path.normcase(os.path.abspath(dest_dir))
-        cur_dst_real = _safe_norm_realpath(root)
-        kept_dst_dirs: list[str] = []
-        for d in sorted(dirs):
-            if (at_dst_top and d.lower() in protected_dirs_lower) or d.lower() == "__pycache__":
-                continue
-            d_path = os.path.join(root, d)
-            if _is_safe_real_subdir(cur_dst_real, dst_root_real, d, d_path, seen_dst):
-                kept_dst_dirs.append(d)
-                visited_prune_dirs.append(d_path)
-        dirs[:] = kept_dst_dirs
+    try:
+        # 1. Walk src_dir and copy/overwrite files (skipping protected top-level dirs, cycles, & junctions)
+        for root, dirs, files in os.walk(src_dir):
+            at_src_top = os.path.normcase(os.path.abspath(root)) == os.path.normcase(os.path.abspath(src_dir))
+            cur_src_real = _safe_norm_realpath(root)
+            kept_src_dirs: list[str] = []
+            for d in sorted(dirs):
+                if at_src_top and d.lower() in protected_dirs_lower:
+                    continue
+                d_path = os.path.join(root, d)
+                if _is_safe_real_subdir(cur_src_real, src_root_real, d, d_path, seen_src):
+                    kept_src_dirs.append(d)
+            dirs[:] = kept_src_dirs
+            for f in files:
+                if f.lower() in protected_signals_lower:
+                    continue
+                src_file = os.path.join(root, f)
+                if os.path.islink(src_file):
+                    continue
+                rel = os.path.relpath(src_file, src_dir)
+                parts = rel.replace("\\", "/").split("/")
+                if parts and parts[0].lower() in protected_dirs_lower:
+                    continue
+                src_rel_files_norm.add(os.path.normcase(rel))
+                rel_dir = os.path.dirname(rel)
+                target_dir = _ensure_safe_dest_dir(dest_dir, dst_root_real, rel_dir)
+                dst_file = os.path.join(target_dir, os.path.basename(rel))
+                if os.path.islink(dst_file):
+                    _unlink_link_or_junction(dst_file)
+                elif os.path.isdir(dst_file):
+                    target_dir_real = _safe_norm_realpath(target_dir)
+                    expected_df_real = _norm_resolved_path(os.path.join(target_dir_real, os.path.basename(rel)))
+                    _rmtree_safe_local(dst_file, dst_root_real, expected_real=expected_df_real)
+                # Never overwrite machine-local config if it already exists
+                if f.lower() in protected_lower and os.path.isfile(dst_file):
+                    continue
+                if os.path.isfile(dst_file):
+                    _backup_existing_file(dst_file)
+                elif not os.path.lexists(dst_file):
+                    created_new.append(dst_file)
+                _copy2_with_retry(src_file, dst_file)
+                copied += 1
 
-        for f in files:
-            dst_file = os.path.join(root, f)
-            rel = os.path.relpath(dst_file, dest_dir)
-            parts = rel.replace("\\", "/").split("/")
-            f_low = f.lower()
-            if f_low in protected_lower or f_low in protected_signals_lower:
-                continue
-            if parts and parts[0].lower() in protected_dirs_lower:
-                continue
-            if any(p.lower() == "__pycache__" for p in parts):
-                continue
-            if f_low.endswith((".log", ".pid", ".flag", ".pending")):
-                continue
-            if os.path.normcase(rel) not in src_rel_files_norm:
-                try:
-                    os.remove(dst_file)
-                    pruned += 1
-                except Exception:
-                    pass
+        # 2. Walk dest_dir top-down with canonical containment/cycle guards, pruning obsolete files & empty dirs
+        seen_dst: set[str] = {dst_root_real}
+        visited_prune_dirs: list[str] = []
 
-    # Remove empty directories bottom-up (except protected ones)
-    for dir_path in reversed(visited_prune_dirs):
-        rel_d = os.path.relpath(dir_path, dest_dir)
-        d_parts = rel_d.replace("\\", "/").split("/")
-        if d_parts and d_parts[0].lower() in protected_dirs_lower:
-            continue
-        try:
-            if os.path.exists(dir_path) and not os.listdir(dir_path):
-                os.rmdir(dir_path)
-        except Exception:
-            pass
+        for root, dirs, files in os.walk(dest_dir, topdown=True):
+            at_dst_top = os.path.normcase(os.path.abspath(root)) == os.path.normcase(os.path.abspath(dest_dir))
+            cur_dst_real = _safe_norm_realpath(root)
+            kept_dst_dirs: list[str] = []
+            for d in sorted(dirs):
+                if (at_dst_top and d.lower() in protected_dirs_lower) or d.lower() == "__pycache__":
+                    continue
+                d_path = os.path.join(root, d)
+                if _is_safe_real_subdir(cur_dst_real, dst_root_real, d, d_path, seen_dst):
+                    kept_dst_dirs.append(d)
+                    visited_prune_dirs.append(d_path)
+            dirs[:] = kept_dst_dirs
+
+            for f in files:
+                dst_file = os.path.join(root, f)
+                rel = os.path.relpath(dst_file, dest_dir)
+                parts = rel.replace("\\", "/").split("/")
+                f_low = f.lower()
+                if f_low in protected_lower or f_low in protected_signals_lower:
+                    continue
+                if parts and parts[0].lower() in protected_dirs_lower:
+                    continue
+                if any(p.lower() == "__pycache__" for p in parts):
+                    continue
+                if f_low.endswith((".log", ".pid", ".flag", ".pending")):
+                    continue
+                if os.path.normcase(rel) not in src_rel_files_norm:
+                    try:
+                        _backup_existing_file(dst_file)
+                        os.remove(dst_file)
+                        pruned += 1
+                    except Exception:
+                        pass
+
+        # Remove empty directories bottom-up (except protected ones)
+        for dir_path in reversed(visited_prune_dirs):
+            rel_d = os.path.relpath(dir_path, dest_dir)
+            d_parts = rel_d.replace("\\", "/").split("/")
+            if d_parts and d_parts[0].lower() in protected_dirs_lower:
+                continue
+            try:
+                if os.path.exists(dir_path) and not os.listdir(dir_path):
+                    os.rmdir(dir_path)
+            except Exception:
+                pass
+    except Exception:
+        for new_path in reversed(created_new):
+            try:
+                if os.path.islink(new_path) or os.path.isfile(new_path):
+                    os.remove(new_path)
+            except OSError:
+                pass
+        for bak_path, orig_path in reversed(backed_up):
+            try:
+                os.makedirs(os.path.dirname(orig_path), exist_ok=True)
+                shutil.copy2(bak_path, orig_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(backup_dir, ignore_errors=True)
 
     return copied, pruned
 
@@ -495,6 +530,7 @@ def generate_worker_updater_code(
     expected_hostname: str = "",
     shared_cluster_dir: str = "",
     expected_sha256: str = "",
+    result_filename: str = "",
 ) -> str:
     """Generate lightweight Python code executed on the remote worker node via RunScript.
 
@@ -504,6 +540,7 @@ def generate_worker_updater_code(
     """
     clean_expected = expected_hostname.strip().lower()
     clean_sha = expected_sha256.strip().lower()
+    clean_result_filename = os.path.basename(result_filename.strip()) if result_filename.strip() else ""
     return f"""import ipaddress
 import json
 import os
@@ -575,9 +612,10 @@ log.append(f"Registered update signal file: {{flag_file}}")
 
 # 3. Write status to shared cluster directory for coordinator inspection
 written = False
+res_name = {clean_result_filename!r} or f"{{node_name}}_update_result.txt"
 if shared_dir and os.path.isdir(shared_dir):
     try:
-        res_file = os.path.join(shared_dir, f"{{node_name}}_update_result.txt")
+        res_file = os.path.join(shared_dir, res_name)
         with open(res_file, "w", encoding="utf-8") as rf:
             rf.write("\\n".join(log) + "\\n")
         written = True
@@ -589,7 +627,7 @@ if not written:
         doc = getattr(getattr(sys.modules.get("Metashape"), "app", None), "document", None)
         if doc and getattr(doc, "path", None):
             out_dir = os.path.dirname(doc.path)
-            res_file = os.path.join(out_dir, f"{{node_name}}_update_result.txt")
+            res_file = os.path.join(out_dir, res_name)
             with open(res_file, "w", encoding="utf-8") as rf:
                 rf.write("\\n".join(log) + "\\n")
     except Exception:
@@ -755,12 +793,16 @@ def ensure_cluster_maintenance_project(shared_root: str, worker_slug: str = "") 
     os.makedirs(files_dir, exist_ok=True)
 
     # Pre-clean any lingering local/network lock files from previous interrupted runs
-    lock_file = os.path.join(files_dir, "lock")
-    if os.path.isfile(lock_file):
-        try:
-            os.remove(lock_file)
-        except Exception:
-            pass
+    for stale_lock in (os.path.join(files_dir, "lock"), f"{psx_path}.lock"):
+        if os.path.isfile(stale_lock):
+            try:
+                os.remove(stale_lock)
+            except OSError:
+                pass
+    try:
+        clear_stale_project_lock(shared_root, rel_path)
+    except Exception:
+        pass
 
     project_zip = os.path.join(files_dir, "project.zip")
     if not os.path.isfile(psx_path) or not os.path.isfile(project_zip):
@@ -821,6 +863,49 @@ def _extract_host_ip(hostaddr: str) -> str:
         if port_s.isdigit() and 1 <= int(port_s) <= 65535:
             return host_p.strip().lower()
     return raw.lower()
+
+
+def is_coordinator_worker(
+    worker: dict,
+    local_hostname: str | None = None,
+    local_ips: set[str] | None = None,
+) -> bool:
+    """Return True if a cluster worker entry belongs to the local coordinator host."""
+    if not isinstance(worker, dict):
+        return False
+    local_h = local_hostname if local_hostname is not None else get_local_hostname()
+    local_short = _short_hostname(local_h)
+    w_short = _short_hostname(str(worker.get("hostname") or ""))
+    if local_short and w_short and not _is_ip_literal(local_short) and not _is_ip_literal(w_short):
+        if w_short == local_short:
+            return True
+    w_ip = _extract_host_ip(str(worker.get("hostaddr") or ""))
+    if not w_ip:
+        return False
+    if w_ip in ("127.0.0.1", "::1"):
+        return True
+    if local_ips is None:
+        resolved_ips: set[str] = set()
+        try:
+            from autometashape.cluster.hardware import get_primary_lan_ip
+
+            pip = _extract_host_ip(get_primary_lan_ip())
+            if pip:
+                resolved_ips.add(pip)
+        except Exception:
+            pass
+        try:
+            import socket
+
+            for info in socket.getaddrinfo(local_h or socket.gethostname(), None):
+                ip_val = _extract_host_ip(info[4][0])
+                if ip_val:
+                    resolved_ips.add(ip_val)
+        except Exception:
+            pass
+    else:
+        resolved_ips = {_extract_host_ip(ip_s) for ip_s in local_ips if ip_s}
+    return w_ip in resolved_ips
 
 
 def update_remote_worker(
@@ -947,7 +1032,10 @@ def update_remote_worker(
                                 break
                     except Exception:
                         pass
-            if target_bid is None and len(active_inprog) == 1:
+            other_busy = [
+                w for w in workers if w.get("worker_id") != wid and str(w.get("state", "")).lower() not in ("ready", "")
+            ]
+            if target_bid is None and len(active_inprog) == 1 and not other_busy:
                 target_bid = active_inprog[0].get("batch_id")
 
         if batches_snapshot and hasattr(client, "setBatchPaused"):
@@ -959,7 +1047,7 @@ def update_remote_worker(
                         bid is not None
                         and bid != target_bid
                         and not b.get("paused")
-                        and bstate in ("queued", "inprogress", "running", "active", "submitted", "pending")
+                        and bstate in ("queued", "submitted", "pending")
                     ):
                         client.setBatchPaused(bid, True)
                         paused_existing_batches.append(bid)
@@ -1093,6 +1181,7 @@ def update_remote_worker(
                     pass
 
         # 5. Ensure per-worker maintenance project
+        res_filename = f"{_sanitize_worker_slug(f'{node_hname}_{wid}')}_update_result.txt"
         rel_project = ensure_cluster_maintenance_project(shared_root, worker_slug=f"{node_hname}_{wid}")
 
         # 6. Build RunScript task locked to target worker's hostname and shared LAN cache
@@ -1102,6 +1191,7 @@ def update_remote_worker(
             expected_hostname=result["hostname"] or "",
             shared_cluster_dir=cluster_shared_dir,
             expected_sha256=payload_sha,
+            result_filename=res_filename,
         )
         net_task = task.toNetworkTask()
 
@@ -1171,13 +1261,18 @@ def update_remote_worker(
 
         # Read node result log if available
         node_name = result["hostname"] or "unknown"
-        res_path = os.path.join(shared_root, ".cluster", f"{node_name}_update_result.txt")
-        if os.path.isfile(res_path):
-            try:
-                with open(res_path, "r", encoding="utf-8") as f:
-                    result["log"] = f.read()
-            except Exception:
-                pass
+        res_candidates = (
+            os.path.join(shared_root, ".cluster", res_filename),
+            os.path.join(shared_root, ".cluster", f"{node_name}_update_result.txt"),
+        )
+        for res_path in res_candidates:
+            if os.path.isfile(res_path):
+                try:
+                    with open(res_path, "r", encoding="utf-8") as f:
+                        result["log"] = f.read()
+                    break
+                except Exception:
+                    pass
 
         result["success"] = True
 
@@ -1224,6 +1319,7 @@ def update_remote_worker(
                         break
             except Exception as e:
                 result["error"] = f"Update succeeded but quitWorker restart failed: {e}"
+                result["success"] = False
 
     finally:
         # 10. Guaranteed teardown: restore other workers' pause states
@@ -1253,12 +1349,22 @@ def update_all_workers_parallel(
     restart: bool = True,
     poll_interval: float = 2.0,
     force: bool = True,
+    exclude_coordinator: bool = True,
 ) -> list[dict]:
     """Dispatches update signals and lifecycle restarts across all online workers in parallel."""
     if Metashape is None or client is None:
         return [{"error": "Metashape Python API is not available", "success": False}]
 
-    workers = list_online_workers(client)
+    all_online = list_online_workers(client)
+    if not all_online:
+        return []
+    if exclude_coordinator:
+        excluded_coords = [w for w in all_online if is_coordinator_worker(w)]
+        coord_ids = {id(w) for w in excluded_coords}
+        workers = [w for w in all_online if id(w) not in coord_ids]
+    else:
+        excluded_coords = []
+        workers = list(all_online)
     if not workers:
         return []
 
@@ -1320,18 +1426,23 @@ def update_all_workers_parallel(
     cluster_shared_dir = os.path.join(shared_root, ".cluster")
 
     paused_existing_batches: list[int] = []
-    orig_worker_paused: dict[int | str, bool] = {}
+    orig_worker_paused: dict[int | str, bool] = {
+        w.get("worker_id"): bool(w.get("paused", False)) for w in excluded_coords if w.get("worker_id") is not None
+    }
     orig_paused_by_wid: dict[Any, bool] = {
-        w.get("worker_id"): bool(w.get("paused", False)) for w in workers if w.get("worker_id") is not None
+        w.get("worker_id"): bool(w.get("paused", False)) for w in all_online if w.get("worker_id") is not None
     }
     orig_paused_by_host: dict[str, bool] = {
-        str(w.get("hostname", "")).strip().lower(): bool(w.get("paused", False)) for w in workers if w.get("hostname")
+        str(w.get("hostname", "")).strip().lower(): bool(w.get("paused", False))
+        for w in all_online
+        if w.get("hostname")
     }
     worker_batches: list[dict] = []
 
     try:
         # 2. Always pause queued batches before isolating workers so unpaused workers cannot steal
-        # production work; only abort active batches when force=True.
+        # production work; only abort active batches when force=True and target workers are busy.
+        target_busy = any(str(w.get("state", "")).lower() not in ("ready", "") for w in workers)
         if hasattr(client, "batchList"):
             try:
                 for b in normalize_rpc_list_response(client.batchList(), "batches"):
@@ -1343,6 +1454,7 @@ def update_all_workers_parallel(
                             paused_existing_batches.append(bid)
                     elif (
                         force
+                        and target_busy
                         and bid is not None
                         and bstate in ("inprogress", "running", "active")
                         and not b.get("aborted")
@@ -1543,9 +1655,14 @@ def update_all_workers_parallel(
                 worker_batches.append(node_res)
                 continue
 
-            # Isolate target worker (pause others) to avoid Metashape worker-stealing / retry thrashing
+            # Isolate target worker (pause all other online workers, including excluded coordinator)
             if hasattr(client, "setWorkerPaused"):
-                for other_w in workers:
+                pause_fleet = list(
+                    {
+                        w.get("worker_id"): w for w in (excluded_coords + workers) if w.get("worker_id") is not None
+                    }.values()
+                )
+                for other_w in pause_fleet:
                     other_id = other_w.get("worker_id")
                     if other_id is not None:
                         try:
@@ -1553,6 +1670,8 @@ def update_all_workers_parallel(
                         except Exception:
                             pass
 
+            res_filename = f"{_sanitize_worker_slug(f'{hname}_{wid}')}_update_result.txt"
+            node_res["result_filename"] = res_filename
             rel_project = ensure_cluster_maintenance_project(shared_root, worker_slug=f"{hname}_{wid}")
             _abort_stale_maintenance_batches(client, rel_project)
 
@@ -1563,6 +1682,7 @@ def update_all_workers_parallel(
                     expected_hostname=hname,
                     shared_cluster_dir=cluster_shared_dir,
                     expected_sha256=payload_sha,
+                    result_filename=res_filename,
                 )
                 net_task = task.toNetworkTask()
                 batch_id = client.createBatch(rel_project, [net_task])
@@ -1623,34 +1743,32 @@ def update_all_workers_parallel(
 
             worker_batches.append(node_res)
 
-        # Restore worker pause states before parallel daemon restarts
-        if hasattr(client, "setWorkerPaused"):
-            for orig_wid, was_paused in orig_worker_paused.items():
-                try:
-                    client.setWorkerPaused(orig_wid, was_paused)
-                except Exception:
-                    pass
-
-        # 5. Read result logs and issue quitWorker in parallel for all completed workers
-        pre_restart_ids = {w.get("worker_id") for w in workers if w.get("worker_id") is not None}
+        # 5. Read result logs and issue quitWorker BEFORE restoring worker pause states
+        pre_restart_ids = {w.get("worker_id") for w in (all_online + workers) if w.get("worker_id") is not None}
         claimed_new_ids: set[Any] = set()
         relaunching_nodes = []
         for nr in worker_batches:
             if nr.get("success"):
                 hname = nr.get("hostname") or "unknown"
-                rf_path = os.path.join(shared_root, ".cluster", f"{hname}_update_result.txt")
-                if os.path.isfile(rf_path):
-                    try:
-                        with open(rf_path, "r", encoding="utf-8") as f:
-                            nr["log"] = f.read()
-                    except Exception:
-                        pass
+                rf_candidates = []
+                if nr.get("result_filename"):
+                    rf_candidates.append(os.path.join(shared_root, ".cluster", str(nr["result_filename"])))
+                rf_candidates.append(os.path.join(shared_root, ".cluster", f"{hname}_update_result.txt"))
+                for rf_path in rf_candidates:
+                    if os.path.isfile(rf_path):
+                        try:
+                            with open(rf_path, "r", encoding="utf-8") as f:
+                                nr["log"] = f.read()
+                            break
+                        except Exception:
+                            pass
                 if restart and hasattr(client, "quitWorker") and nr.get("worker_id") is not None:
                     try:
                         client.quitWorker(nr["worker_id"])
                         relaunching_nodes.append(nr)
                     except Exception as e_quit:
                         nr["error"] = f"Update succeeded but quitWorker failed: {e_quit}"
+                        nr["success"] = False
 
         # 6. Await parallel reconnection (budget allows ZIP mirror + Metashape GPU probe on startup)
         if relaunching_nodes:

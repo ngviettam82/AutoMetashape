@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 import time
 from collections import defaultdict, deque
@@ -21,11 +22,17 @@ except ImportError:
     Metashape = None
 
 
-def filter_image_quality(chunk, min_quality: float = 0.5) -> int:
+def filter_image_quality(chunk, min_quality: float = 0.5, skip_analyze: bool = False) -> int:
     """Estimates sharpness quality for all ingested photos and disables blurry photos."""
     print(f"\n[Quality Filter] Estimating sharpness quality across {len(chunk.cameras)} cameras...", flush=True)
     t_qual = time.time()
-    chunk.analyzeImages()
+    has_existing_quality = any(
+        "Image/Quality" in getattr(c, "meta", {})
+        for c in getattr(chunk, "cameras", None) or []
+        if getattr(c, "enabled", True)
+    )
+    if not (skip_analyze and has_existing_quality):
+        chunk.analyzeImages()
 
     regular_type = (
         getattr(getattr(getattr(Metashape, "Camera", None), "Type", None), "Regular", None)
@@ -379,7 +386,21 @@ def auto_crop_to_main_structure(chunk, padding: float = 0.15) -> bool:
     min_y, max_y = robust_bounds(local_y, k=k_rb)
     min_z, max_z = robust_bounds(local_z, k=max(4.0, k_rb))
     if outward_or_parallel and cam_all:
-        cam_local = [eff_rot_t * p for p in cam_all]
+        # Reject isolated misposed outlier cameras before expanding the region box.
+        inlier_cams = cam_all
+        if len(cam_all) >= 5:
+            cam_local_raw = [eff_rot_t * p for p in cam_all]
+            med_cx = sorted(p.x for p in cam_local_raw)[len(cam_local_raw) // 2]
+            med_cy = sorted(p.y for p in cam_local_raw)[len(cam_local_raw) // 2]
+            dists_c = [math.hypot(p.x - med_cx, p.y - med_cy) for p in cam_local_raw]
+            med_dc = sorted(dists_c)[len(dists_c) // 2]
+            mad_dc = sorted(abs(d - med_dc) for d in dists_c)[len(dists_c) // 2]
+            sigma_dc = 1.4826 * mad_dc
+            floor_c = max(1000.0 / scale, 5.0 * sigma_dc)
+            filtered_cam_local = [p for p, d in zip(cam_local_raw, dists_c) if (d - med_dc) <= floor_c]
+            cam_local = filtered_cam_local if len(filtered_cam_local) >= 3 else cam_local_raw
+        else:
+            cam_local = [eff_rot_t * p for p in inlier_cams]
         cxs = [p.x for p in cam_local]
         cys = [p.y for p in cam_local]
         czs = [p.z for p in cam_local]
@@ -810,14 +831,16 @@ def execute_usgs_gradual_selection(
         lim_idx = min(n_v - 1, max(0, int(n_v * (1.0 - max_removal_ratio))))
         lim = vals[lim_idx]
         eff = max(base_thresh, lim) if base_thresh < lim else base_thresh
-        # Guard against tied values at `eff` wiping out more than max_removal_ratio
-        would_drop = sum(1 for v in vals if v >= eff)
+        # Guard against tied values at `eff` wiping out more than max_removal_ratio via O(log N) bisect.
+        would_drop = n_v - bisect.bisect_left(vals, eff)
         if would_drop > max_drop:
-            # Find smallest strictly larger threshold whose drop count fits within budget
-            distinct_hi = sorted({v for v in vals if v > eff})
-            for cand in distinct_hi:
-                if sum(1 for v in vals if v >= cand) <= max_drop:
+            # Find smallest strictly larger threshold whose drop count fits within budget.
+            idx = bisect.bisect_right(vals, eff)
+            while idx < n_v:
+                cand = vals[idx]
+                if (n_v - idx) <= max_drop:
                     return cand
+                idx = bisect.bisect_right(vals, cand)
             return None
         return eff
 

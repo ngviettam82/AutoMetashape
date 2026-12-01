@@ -48,6 +48,7 @@ from autometashape.cluster.orchestrator import (
     SURFACE_TYPE_MAP,
     TARGET_TYPE_MAP,
     TILED_MODEL_FORMAT_MAP,
+    _enable_subdivide,
     _has_dense_points,
     build_cluster_crop_task,
     build_cluster_gradual_selection_tasks,
@@ -77,15 +78,20 @@ from autometashape.core.alignment_hygiene import (
     zero_unstable_lens_params,
 )
 from autometashape.core.crs_utils import (
+    build_format_model_georef,
+    build_model_export_georef,
     classify_crs,
     crs_linear_unit_to_meters,
     crs_vertical_unit_to_meters,
     get_camera_crs,
-    get_marker_crs,
-    is_compound_or_geoid_crs,
     is_georeferenced_crs,
     is_linear_crs,
     is_local_or_engineering_crs,
+    read_model_georef_for_import,
+    select_metric_projection,
+    select_model_target_crs,
+    select_point_cloud_export_crs,
+    write_model_georef_sidecar,
 )
 from autometashape.core.export import infer_project_name
 from autometashape.core.filtering import (
@@ -98,10 +104,8 @@ from autometashape.core.icp_bridge import bridge_disconnected_islands
 from autometashape.core.telemetry import (
     analyze_survey_physics,
     classify_sensor_shutter,
-    compute_utm_epsg,
     derive_pro_photogrammetry_plan,
     discover_image_subfolder_groups,
-    is_projected_crs,
     parse_xmp_telemetry,
     print_pro_engineering_report,
 )
@@ -172,6 +176,33 @@ def _is_metric_raster_crs(crs: Any) -> bool:
     return crs is not None and is_linear_crs(crs)
 
 
+class _ClusterBatchAbortedError(RuntimeError):
+    """Raised when a dispatched cluster batch is aborted by an operator or server."""
+
+
+def _query_workers_and_pause_state(client: Any, target_wid: Any) -> tuple[bool, list[Any]]:
+    """Query ``client.workerList()`` once to capture ``target_wid`` pause state and full worker list."""
+    raw_w = client.workerList()
+    w_list = (
+        raw_w.get("workers", []) if isinstance(raw_w, dict) else (raw_w if isinstance(raw_w, (list, tuple)) else [])
+    )
+    orig_paused = False
+    if target_wid is not None:
+        for w in w_list:
+            wid_v = w.get("worker_id") if isinstance(w, dict) else getattr(w, "id", None)
+            if wid_v == target_wid:
+                orig_paused = bool(w.get("paused", False) if isinstance(w, dict) else getattr(w, "paused", False))
+                break
+    return orig_paused, list(w_list)
+
+
+def _enable_subdivide_all(tasks: list[Any]) -> list[Any]:
+    """Enable ``subdivide_task = True`` across any subdividable tasks in ``tasks``."""
+    for task in tasks:
+        _enable_subdivide(task)
+    return tasks
+
+
 def _scale_resolution_to_crs_units(resolution_m: float, crs: Any) -> float:
     """Convert a meter value into target CRS linear units (e.g. contours or projected units)."""
     if resolution_m <= 0.0:
@@ -232,185 +263,38 @@ def _managed_pipeline_resources(fn):
 
 
 def _select_metric_projection(chunk: Any, asset_label: str, preserve_vertical: bool = False) -> tuple[Any, Any, bool]:
-    """Select a projected metric OrthoProjection for DEM/Orthomosaic generation.
-
-    Returns ``(proj, target_crs, is_metric)``. Uses circular antimeridian-safe median longitude and
-    median latitude across enabled GPS cameras (falling back to enabled GCP markers) and leaves
-    LOCAL_CS / unreferenced chunks untouched. When ``preserve_vertical=True``, compound/geoid
-    vertical datums are preserved instead of being stripped by a pure 2D EPSG override.
-    """
-    proj_cls = getattr(Metashape, "OrthoProjection", None) if Metashape is not None else None
-    proj = proj_cls() if proj_cls is not None else None
-    target_crs = getattr(chunk, "crs", None)
-    if (
-        target_crs
-        and not is_projected_crs(target_crs)
-        and not _is_local_or_unreferenced_crs(target_crs)
-        and not (preserve_vertical and is_compound_or_geoid_crs(target_crs))
-    ):
-        cam_crs = get_camera_crs(chunk)
-        marker_crs = get_marker_crs(chunk)
-        try:
-            wgs84 = Metashape.CoordinateSystem("EPSG::4326")
-        except Exception:
-            wgs84 = None
-        cam_kind = classify_crs(cam_crs) if cam_crs is not None else "geographic"
-        lons: list[float] = []
-        lats: list[float] = []
-        if cam_kind != "local":
-            for cam in getattr(chunk, "cameras", None) or []:
-                ref = getattr(cam, "reference", None)
-                loc = getattr(ref, "location", None) if ref is not None else None
-                if (
-                    loc is not None
-                    and getattr(ref, "enabled", True)
-                    and getattr(cam, "transform", None)
-                    and getattr(cam, "enabled", True)
-                ):
-                    pt = loc
-                    if cam_kind in ("projected", "geocentric"):
-                        if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
-                            continue
-                        try:
-                            pt = Metashape.CoordinateSystem.transform(loc, cam_crs, wgs84)
-                        except Exception:
-                            continue
-                        if pt is None:
-                            continue
-                    elif wgs84 is not None and cam_crs is not None and hasattr(Metashape, "CoordinateSystem"):
-                        try:
-                            cand = Metashape.CoordinateSystem.transform(loc, cam_crs, wgs84)
-                            if (
-                                cand is not None
-                                and isinstance(getattr(cand, "x", None), (int, float))
-                                and isinstance(getattr(cand, "y", None), (int, float))
-                            ):
-                                pt = cand
-                        except Exception:
-                            pt = loc
-                    try:
-                        lon = float(pt.x)
-                        lat = float(pt.y)
-                    except Exception:
-                        continue
-                    if (
-                        math.isfinite(lon)
-                        and math.isfinite(lat)
-                        and -180.0 <= lon <= 180.0
-                        and -90.0 <= lat <= 90.0
-                        and (abs(lat) > 0.001 or abs(lon) > 0.001)
-                    ):
-                        lons.append(lon)
-                        lats.append(lat)
-        if not lons:
-            marker_kind = classify_crs(marker_crs) if marker_crs is not None else "geographic"
-            if marker_kind != "local":
-                for marker in getattr(chunk, "markers", None) or []:
-                    mref = getattr(marker, "reference", None)
-                    mloc = getattr(mref, "location", None) if mref is not None else None
-                    if mloc is None or not getattr(mref, "enabled", True):
-                        continue
-                    pt = mloc
-                    if marker_kind in ("projected", "geocentric"):
-                        if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
-                            continue
-                        try:
-                            pt = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
-                        except Exception:
-                            continue
-                        if pt is None:
-                            continue
-                    elif wgs84 is not None and marker_crs is not None and hasattr(Metashape, "CoordinateSystem"):
-                        try:
-                            cand = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
-                            if (
-                                cand is not None
-                                and isinstance(getattr(cand, "x", None), (int, float))
-                                and isinstance(getattr(cand, "y", None), (int, float))
-                            ):
-                                pt = cand
-                        except Exception:
-                            pt = mloc
-                    try:
-                        lon = float(pt.x)
-                        lat = float(pt.y)
-                    except Exception:
-                        continue
-                    if (
-                        math.isfinite(lon)
-                        and math.isfinite(lat)
-                        and -180.0 <= lon <= 180.0
-                        and -90.0 <= lat <= 90.0
-                        and (abs(lat) > 0.001 or abs(lon) > 0.001)
-                    ):
-                        lons.append(lon)
-                        lats.append(lat)
-        if not lons:
-            mat = getattr(getattr(chunk, "transform", None), "matrix", None)
-            if mat is not None and wgs84 is not None:
-                try:
-                    for cam in getattr(chunk, "cameras", None) or []:
-                        if (
-                            getattr(cam, "transform", None)
-                            and getattr(cam, "enabled", True)
-                            and getattr(cam, "center", None) is not None
-                        ):
-                            pt = wgs84.project(mat.mulp(cam.center))
-                            lon, lat = float(pt.x), float(pt.y)
-                            if math.isfinite(lon) and math.isfinite(lat) and abs(lon) <= 180.0 and abs(lat) <= 90.0:
-                                lons.append(lon)
-                                lats.append(lat)
-                except Exception:
-                    pass
-        if lons and lats:
-            lats.sort()
-            med_lat = lats[len(lats) // 2]
-            sin_sum = sum(math.sin(math.radians(v)) for v in lons)
-            cos_sum = sum(math.cos(math.radians(v)) for v in lons)
-            if abs(sin_sum) > 1e-12 or abs(cos_sum) > 1e-12:
-                mean_lon = math.degrees(math.atan2(sin_sum, cos_sum))
-                unwrapped_offsets = sorted(((v - mean_lon + 180.0) % 360.0) - 180.0 for v in lons)
-                med_off = unwrapped_offsets[len(unwrapped_offsets) // 2]
-                med_lon = ((mean_lon + med_off + 180.0) % 360.0) - 180.0
-            else:
-                lons.sort()
-                med_lon = lons[len(lons) // 2]
-            utm_epsg = compute_utm_epsg(med_lon, med_lat)
-            try:
-                target_crs = Metashape.CoordinateSystem(f"EPSG::{utm_epsg}")
-                print(
-                    f"  [Geodesy] Selected Projected Metric CRS: {target_crs.name} (EPSG:{utm_epsg}) "
-                    f"for {asset_label} metric scale.",
-                    flush=True,
-                )
-            except Exception:
-                target_crs = chunk.crs
-    if target_crs and proj is not None:
-        try:
-            proj.crs = target_crs
-        except Exception:
-            pass
-    return proj, target_crs, _is_metric_raster_crs(target_crs)
+    """Select a projected metric OrthoProjection for DEM/Orthomosaic generation."""
+    return select_metric_projection(
+        chunk,
+        asset_label=asset_label,
+        metashape_mod=Metashape,
+        preserve_vertical=preserve_vertical,
+        require_aligned_cameras=True,
+        log_selection=True,
+    )
 
 
-def _apply_model_georef_to_task(task: Any, georef: dict[str, Any]) -> None:
-    """Apply export `crs`/`shift` from `georef` to a `Metashape.Tasks.ExportModel` task."""
+def _apply_model_georef_to_task(task: Any, georef: dict[str, Any], with_xml: bool = False) -> None:
+    """Apply export `crs`/`shift`/`save_metadata_xml` from `georef` to a `Metashape.Tasks.ExportModel` task."""
     if georef.get("crs") is not None:
         task.crs = georef["crs"]
         if georef.get("shift") is not None:
             task.shift = georef["shift"]
+        if with_xml and hasattr(task, "save_metadata_xml"):
+            task.save_metadata_xml = True
 
 
-def _select_model_export_georef(chunk: Any) -> dict[str, Any]:
-    """Return ``exportModel`` ``crs``/``shift`` kwargs so meshes are exported in projected world coordinates.
-
-    Geographic chunks use the same metric UTM CRS as the orthomosaic/DEM; projected and compound/geoid chunk
-    CRSs are kept as-is; local/unreferenced chunks return ``{}`` and keep Metashape's local coordinates.
-    """
+def _select_model_export_georef(chunk: Any, fmt_key: str | None = None) -> dict[str, Any]:
+    """Return format-aware ``exportModel`` kwargs so meshes carry projected world coordinates."""
     try:
-        from autometashape.core.crs_utils import build_model_export_georef
-
-        _proj, target_crs, _is_metric = _select_metric_projection(chunk, "Model", preserve_vertical=True)
+        target_crs = select_model_target_crs(
+            chunk,
+            metashape_mod=Metashape,
+            require_aligned_cameras=True,
+            log_selection=True,
+        )
+        if fmt_key:
+            return build_format_model_georef(chunk, target_crs, fmt_key, metashape_mod=Metashape)
         return build_model_export_georef(chunk, target_crs, metashape_mod=Metashape)
     except Exception as exc_georef:
         print(
@@ -422,18 +306,7 @@ def _select_model_export_georef(chunk: Any) -> dict[str, Any]:
 
 def _select_point_cloud_export_crs(chunk: Any, asset_label: str) -> Any:
     """Select a projected metric CRS when exporting point clouds from a geographic chunk CRS."""
-    cur_crs = getattr(chunk, "crs", None)
-    if (
-        cur_crs is None
-        or is_projected_crs(cur_crs)
-        or _is_local_or_unreferenced_crs(cur_crs)
-        or is_compound_or_geoid_crs(cur_crs)
-    ):
-        return None
-    _, target_crs, is_metric = _select_metric_projection(chunk, asset_label)
-    if is_metric and target_crs is not None and target_crs is not cur_crs and is_projected_crs(target_crs):
-        return target_crs
-    return None
+    return select_point_cloud_export_crs(chunk, asset_label=asset_label, metashape_mod=Metashape)
 
 
 def _extract_meta_str(meta_obj: Any, key: str) -> str:
@@ -1485,7 +1358,97 @@ def run_reconstruction(
 
         is_already_in_scratch = bool(resolved_scratch and is_subpath(output_dir, resolved_scratch))
         if has_space and resolved_scratch and not is_already_in_scratch:
-            target_network_output = os.path.abspath(output_dir)
+            cand_target_net = os.path.abspath(output_dir)
+            if resume:
+                cand_psx = os.path.join(cand_target_net, f"{project_name}.psx")
+                cand_legacy = os.path.join(cand_target_net, "building_reconstruction.psx")
+                ro_net_psx = (
+                    cand_psx if os.path.isfile(cand_psx) else (cand_legacy if os.path.isfile(cand_legacy) else None)
+                )
+                expected_resume_assets: list[str] = []
+                if export_obj:
+                    expected_resume_assets.append("obj")
+                if export_glb:
+                    expected_resume_assets.append("glb")
+                if export_fbx:
+                    expected_resume_assets.append("fbx")
+                if export_ply:
+                    expected_resume_assets.append("ply")
+                if export_dxf:
+                    expected_resume_assets.append("dxf")
+                if export_dem:
+                    expected_resume_assets.append("dem")
+                if export_ortho:
+                    expected_resume_assets.append("ortho")
+                if export_point_cloud:
+                    expected_resume_assets.append("point_cloud")
+                if export_tie_points:
+                    expected_resume_assets.append("tie_points")
+                if export_report:
+                    expected_resume_assets.append("report")
+                if build_tiled_model:
+                    expected_resume_assets.append("tiled_model")
+                has_pending_mutation = any(
+                    [
+                        rebake_texture,
+                        close_holes,
+                        smooth_mesh,
+                        decimate_mesh,
+                        remove_lighting,
+                        calibrate_colors,
+                        classify_ground,
+                        classify_points,
+                        pause_after_crop,
+                        bool(filter_point_confidence and filter_point_confidence > 0),
+                        bool(build_contours),
+                        bool(build_point_cloud and not export_point_cloud),
+                        bool(build_dem and not export_dem),
+                        bool(build_orthomosaic and not export_ortho),
+                    ]
+                )
+                if ro_net_psx and expected_resume_assets and not has_pending_mutation and Metashape is not None:
+                    try:
+                        from autometashape.core.verification import verify_project_deliverables
+
+                        v_rep = verify_project_deliverables(
+                            cand_target_net,
+                            expected_assets=expected_resume_assets + ["psx"],
+                            project_name=project_name,
+                        )
+                        if v_rep.get("intact"):
+                            ro_doc = Metashape.Document()
+                            try:
+                                _safe_remove_stale_psx_lock(ro_net_psx)
+                                ro_doc.open(ro_net_psx, read_only=True, ignore_lock=True)
+                                ro_ch, _ro_ac, ro_ok = resolve_checkpoint_chunk(ro_doc)
+                                assets_ok = bool(ro_ok and ro_ch is not None)
+                                if assets_ok and any((export_obj, export_glb, export_fbx, export_ply, export_dxf)):
+                                    assets_ok = _has_valid_mesh(ro_ch)
+                                if assets_ok and export_dem:
+                                    assets_ok = getattr(ro_ch, "elevation", None) is not None
+                                if assets_ok and export_ortho:
+                                    assets_ok = getattr(ro_ch, "orthomosaic", None) is not None
+                                if assets_ok and export_point_cloud:
+                                    assets_ok = _has_dense_points(ro_ch)
+                                if assets_ok and build_tiled_model:
+                                    assets_ok = getattr(ro_ch, "tiled_model", None) is not None
+                                if assets_ok:
+                                    print(
+                                        f"  [Local Scratch Staging] All requested deliverables already verified intact "
+                                        f"on '{cand_target_net}'; skipping scratch staging copy & re-export.",
+                                        flush=True,
+                                    )
+                                    emit_ipc_event(IPC_COMPLETE)
+                                    return
+                            finally:
+                                try:
+                                    ro_doc.clear()
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+
+            target_network_output = cand_target_net
             stage_hash = hashlib.sha256(os.path.normcase(target_network_output).encode("utf-8")).hexdigest()[:8]
             local_staging_dir = os.path.join(resolved_scratch, f"{project_name}_{stage_hash}_{os.getpid()}_local_stage")
             os.makedirs(local_staging_dir, exist_ok=True)
@@ -1597,11 +1560,13 @@ def run_reconstruction(
     doc = None
     chunk = None
     staging_checkpoint_saved = False
+    doc_dirty = False
 
     def _save_stage_checkpoint(target_path: str | None = None) -> Any:
-        nonlocal staging_checkpoint_saved
+        nonlocal staging_checkpoint_saved, doc_dirty
         saved_chunk = save_checkpoint(doc, target_path or psx_out)
         staging_checkpoint_saved = True
+        doc_dirty = False
         return saved_chunk
 
     def _sync_staging_to_central_share(replace_fresh_project: bool = False, is_atexit: bool = False) -> bool:
@@ -2080,41 +2045,41 @@ def run_reconstruction(
         if doc.chunk is None and len(doc.chunks) > 0:
             doc.chunk = doc.chunks[0]
 
+    def _rel_under_network_only(target_file: str) -> str | None:
+        if not network_path or not target_file:
+            return None
+        norm_tgt = os.path.abspath(target_file).replace("\\\\", "/").replace("\\", "/")
+        norm_net = network_path.strip().replace("\\\\", "/").replace("\\", "/").rstrip("/")
+        try:
+            abs_tgt = os.path.abspath(target_file)
+            abs_net = os.path.abspath(network_path)
+            if abs_net.startswith(r"\\") and abs_net.count("\\") == 3 and not abs_net.endswith("\\"):
+                abs_net_norm = abs_net + "\\"
+            else:
+                abs_net_norm = abs_net
+            if os.path.commonpath([abs_tgt, abs_net_norm]).lower().rstrip("\\") == abs_net.lower().rstrip("\\"):
+                return os.path.relpath(abs_tgt, abs_net_norm).replace("\\", "/")
+        except Exception:
+            pass
+        tgt_is_unc = target_file.strip().startswith((r"\\", "//"))
+        net_is_unc = network_path.strip().startswith((r"\\", "//"))
+        if tgt_is_unc and net_is_unc:
+            net_parts = [p for p in norm_net.split("/") if p]
+            tgt_parts = [p for p in norm_tgt.split("/") if p]
+            if len(net_parts) >= 2 and len(tgt_parts) >= 2 and net_parts[1].lower() == tgt_parts[1].lower():
+                net_tail = [p.lower() for p in net_parts[2:]]
+                tgt_tail_lower = [p.lower() for p in tgt_parts[2:]]
+                if tgt_tail_lower[: len(net_tail)] == net_tail:
+                    rel = "/".join(tgt_parts[2 + len(net_tail) :])
+                    if rel:
+                        return rel
+        return None
+
     def get_cluster_rel_path(target_file: str = "") -> str:
         tgt = target_file or psx_out
-        if network_path:
-            norm_tgt = os.path.abspath(tgt).replace("\\\\", "/").replace("\\", "/")
-            norm_net = network_path.strip().replace("\\\\", "/").replace("\\", "/").rstrip("/")
-
-            # 1. Try standard commonpath if on same drive or both UNC
-            try:
-                abs_tgt = os.path.abspath(tgt)
-                abs_net = os.path.abspath(network_path)
-                if abs_net.startswith(r"\\") and abs_net.count("\\") == 3 and not abs_net.endswith("\\"):
-                    abs_net_norm = abs_net + "\\"
-                else:
-                    abs_net_norm = abs_net
-                if os.path.commonpath([abs_tgt, abs_net_norm]).lower().rstrip("\\") == abs_net.lower().rstrip("\\"):
-                    return os.path.relpath(abs_tgt, abs_net_norm).replace("\\", "/")
-            except Exception:
-                pass
-
-            # 2. Only fall back to UNC share-name matching when BOTH paths are UNC paths
-            # (e.g. hostname vs IP alias like \\NAS\catp vs \\10.5.10.202\catp). Never rewrite
-            # unrelated local paths (e.g. D:\Local\catp\proj.psx) into a UNC share.
-            tgt_is_unc = tgt.strip().startswith((r"\\", "//"))
-            net_is_unc = network_path.strip().startswith((r"\\", "//"))
-            if tgt_is_unc and net_is_unc:
-                net_parts = [p for p in norm_net.split("/") if p]
-                tgt_parts = [p for p in norm_tgt.split("/") if p]
-                if len(net_parts) >= 2 and len(tgt_parts) >= 2 and net_parts[1].lower() == tgt_parts[1].lower():
-                    net_tail = [p.lower() for p in net_parts[2:]]
-                    tgt_tail_lower = [p.lower() for p in tgt_parts[2:]]
-                    if tgt_tail_lower[: len(net_tail)] == net_tail:
-                        rel = "/".join(tgt_parts[2 + len(net_tail) :])
-                        if rel:
-                            return rel
-
+        rel_under = _rel_under_network_only(tgt)
+        if rel_under:
+            return rel_under
         return os.path.basename(tgt.replace("\\", "/"))
 
     def get_cluster_export_path(target_file: str) -> str:
@@ -2130,7 +2095,7 @@ def run_reconstruction(
                 tgt_parts = [p for p in norm_tgt.split("/") if p]
                 if len(net_parts) >= 2 and len(tgt_parts) >= 2 and net_parts[1].lower() != tgt_parts[1].lower():
                     return norm_tgt
-            rel = get_cluster_rel_path(target_file)
+            rel = _rel_under_network_only(target_file)
             if rel and rel.lower() != norm_tgt.lower() and not rel.lower().startswith(clean_net.lower()):
                 return f"{clean_net}/{rel}"
         return norm_tgt
@@ -2164,7 +2129,7 @@ def run_reconstruction(
                     f"[Cluster] Illegal stage-by-stage network task dispatch attempted for '{task_desc}'. "
                     "The offline monolithic process is the exclusive execution method for independent workers."
                 )
-            net_tasks = [t.toNetworkTask(chunk_target) for t in task_list]
+            net_tasks = [t.toNetworkTask(chunk_target) for t in _enable_subdivide_all(list(task_list))]
             try:
                 doc.clear()
             except Exception:
@@ -2238,7 +2203,22 @@ def run_reconstruction(
                         f"  [Cluster] [OK] Task '{task_desc}' finished on cluster in {elapsed_min:.2f} min!", flush=True
                     )
                     break
-                elif b_status in ("failed", "aborted"):
+                elif b_status == "aborted":
+                    raw_b_st = str(b_info.get("state", "")).lower() if isinstance(b_info, dict) else ""
+                    if raw_b_st not in ("completed", "failed", "aborted", "cancelled"):
+                        try:
+                            net_client.abortBatch(batch_id)
+                        except Exception:
+                            pass
+                    active_batch_id = None
+                    err_str = b_err or "aborted by operator or server"
+                    print(
+                        f"  [Cluster] [ABORTED] Task '{task_desc}' aborted: {err_str} "
+                        "(skipping worker pause/failover and local fallback).",
+                        flush=True,
+                    )
+                    raise _ClusterBatchAbortedError(f"Cluster batch #{batch_id} aborted for '{task_desc}': {err_str}")
+                elif b_status == "failed":
                     raw_b_st = str(b_info.get("state", "")).lower() if isinstance(b_info, dict) else ""
                     if raw_b_st not in ("completed", "failed", "aborted", "cancelled"):
                         try:
@@ -2282,16 +2262,14 @@ def run_reconstruction(
                         )
                         emit_ipc_event(f"@@AUTOMETASHAPE_BAD_ALLOC:{stage_key or 'task'}:{failed_w_id}@@")
 
+                        orig_w_paused = False
+                        paused_w = False
                         try:
-                            if failed_w_id is not None:
+                            orig_w_paused, w_list = _query_workers_and_pause_state(net_client, failed_w_id)
+                            if failed_w_id is not None and not orig_w_paused:
                                 net_client.setWorkerPaused(failed_w_id, True)
+                                paused_w = True
 
-                            raw_w = net_client.workerList()
-                            w_list = (
-                                raw_w.get("workers", [])
-                                if isinstance(raw_w, dict)
-                                else (raw_w if isinstance(raw_w, (list, tuple)) else [])
-                            )
                             other_workers = [
                                 w
                                 for w in w_list
@@ -2360,9 +2338,9 @@ def run_reconstruction(
                                 f"  [Cluster] Note: could not hand off task to another worker: {e_handoff}", flush=True
                             )
                         finally:
-                            if failed_w_id is not None:
+                            if paused_w and failed_w_id is not None:
                                 try:
-                                    net_client.setWorkerPaused(failed_w_id, False)
+                                    net_client.setWorkerPaused(failed_w_id, orig_w_paused)
                                 except Exception:
                                     pass
 
@@ -2375,6 +2353,8 @@ def run_reconstruction(
             chunk = doc.chunk
             return True
 
+        except _ClusterBatchAbortedError:
+            raise
         except Exception as e_dispatch:
             if active_batch_id is not None:
                 try:
@@ -2456,6 +2436,7 @@ def run_reconstruction(
                 if orphan_icp and hasattr(doc, "remove"):
                     try:
                         doc.remove(orphan_icp)
+                        doc_dirty = True
                         print(
                             f"  [Resume Guard] Cleaned up {len(orphan_icp)} orphaned temporary ICP chunk(s).",
                             flush=True,
@@ -2540,6 +2521,7 @@ def run_reconstruction(
                 # _sync_staging_to_central_share(replace_fresh_project=True) replaces them atomically on completion.
         chunk = doc.addChunk()
         chunk.label = "Production_Reconstruction"
+        doc_dirty = True
 
     def _add_photos_with_layout(target_chunk: Any, paths: list[str]) -> None:
         lay_str = (photo_layout or "auto").strip().lower()
@@ -2625,8 +2607,14 @@ def run_reconstruction(
                 flush=True,
             )
         else:
-            # Step 1: Discover Images (Single-folder or Multi-Subfolder Chunks)
-            if exclude_folders:
+            # Step 1: Discover Images (Single-folder or Multi-Subfolder Chunks), reusing telemetry scan when present
+            if (
+                isinstance(survey_physics, dict)
+                and isinstance(survey_physics.get("photo_groups"), dict)
+                and survey_physics["photo_groups"]
+            ):
+                groups = survey_physics["photo_groups"]
+            elif exclude_folders:
                 groups = discover_image_subfolder_groups(
                     images_dir, output_dir=target_network_output or output_dir, exclude_folders=exclude_folders
                 )
@@ -3410,7 +3398,16 @@ def run_reconstruction(
                         flush=True,
                     )
                     unified_succeeded = True
-                elif b_status in ("failed", "aborted"):
+                elif b_status == "aborted":
+                    print(
+                        f"  [Cluster] [ABORTED] Unified batch #{batch_id} aborted: {b_err} "
+                        "(skipping worker pause, handoff, and scratch restart).",
+                        flush=True,
+                    )
+                    raise _ClusterBatchAbortedError(
+                        f"[Cluster] Monolithic batch #{batch_id} for '{project_name}' was aborted: {b_err}"
+                    )
+                elif b_status == "failed":
                     print(f"  [Cluster] [ERROR] Unified batch {b_status}: {b_err}", flush=True)
                     tasks_info = (
                         [t for t in (b_info.get("tasks") or []) if isinstance(t, dict)]
@@ -3437,21 +3434,17 @@ def run_reconstruction(
                     emit_ipc_event(f"@@AUTOMETASHAPE_UNIFIED_FAIL:{batch_id}:{fw_label}@@")
 
                     # Tier 1 Handoff / Resume: Re-dispatch RunScript task with resume=True to another cluster node
+                    orig_failed_paused = False
                     paused_failed_worker = False
                     try:
-                        if failed_worker_id is not None:
+                        orig_failed_paused, w_list = _query_workers_and_pause_state(net_client, failed_worker_id)
+                        if failed_worker_id is not None and not orig_failed_paused:
                             try:
                                 net_client.setWorkerPaused(failed_worker_id, True)
                                 paused_failed_worker = True
                             except Exception:
                                 pass
 
-                        raw_w = net_client.workerList()
-                        w_list = (
-                            raw_w.get("workers", [])
-                            if isinstance(raw_w, dict)
-                            else (raw_w if isinstance(raw_w, (list, tuple)) else [])
-                        )
                         other_workers = [
                             w
                             for w in w_list
@@ -3488,7 +3481,7 @@ def run_reconstruction(
                             )
 
                             # Wait briefly for a healthy sibling worker to claim the handoff batch before
-                            # unpausing the failed worker (prevents the failed node from re-claiming it).
+                            # restoring the failed worker's pause state (prevents re-claiming).
                             if paused_failed_worker:
                                 claim_deadline = time.time() + 5.0
                                 while time.time() < claim_deadline:
@@ -3504,10 +3497,10 @@ def run_reconstruction(
                                         break
                                     time.sleep(0.5)
                                 try:
-                                    net_client.setWorkerPaused(failed_worker_id, False)
+                                    net_client.setWorkerPaused(failed_worker_id, orig_failed_paused)
                                     paused_failed_worker = False
                                     print(
-                                        f"  [Cluster] Worker {failed_worker_id} unpaused and freed to process the next project in the queue.",
+                                        f"  [Cluster] Worker {failed_worker_id} pause state restored and freed.",
                                         flush=True,
                                     )
                                 except Exception:
@@ -3598,7 +3591,7 @@ def run_reconstruction(
                     finally:
                         if paused_failed_worker and failed_worker_id is not None:
                             try:
-                                net_client.setWorkerPaused(failed_worker_id, False)
+                                net_client.setWorkerPaused(failed_worker_id, orig_failed_paused)
                             except Exception:
                                 pass
 
@@ -3662,6 +3655,8 @@ def run_reconstruction(
                         matched = dispatch_cluster_task(t_m, "GPU Feature Matching", "match")
                         if matched:
                             chunk = doc.chunk
+                    except _ClusterBatchAbortedError:
+                        raise
                     except Exception as e_m_dispatch:
                         print(
                             f"  [Cluster] MatchPhotos dispatch exception: {e_m_dispatch}. Running locally...",
@@ -3698,6 +3693,8 @@ def run_reconstruction(
                         aligned = dispatch_cluster_task(t_a, "Camera Alignment & Bundle Adjustment", "align")
                         if aligned:
                             chunk = doc.chunk
+                    except _ClusterBatchAbortedError:
+                        raise
                     except Exception as e_a_dispatch:
                         print(
                             f"  [Cluster] AlignCameras dispatch exception: {e_a_dispatch}. Running locally...",
@@ -3730,7 +3727,7 @@ def run_reconstruction(
                 if not adaptive_fitting:
                     zero_unstable_lens_params(chunk)
 
-                if alignment_hygiene and not cluster_enabled:
+                if alignment_hygiene and not (cluster_enabled and network_independent_workers):
                     audit_res = classify_and_quarantine_islands(chunk)
                     unaligned_groups = (
                         find_unaligned_overlapping_groups(
@@ -3762,6 +3759,7 @@ def run_reconstruction(
                             tiepoint_limit=tiepoint_limit,
                             run_gradual_selection=bool(filter_tiepoints),
                             adaptive_fitting=bool(adaptive_fitting),
+                            save_after_merge=False,
                         )
                         if filter_tiepoints and (
                             not (_icp_stats or {}).get("triggered") or (_icp_stats or {}).get("runtime_missing")
@@ -3802,6 +3800,8 @@ def run_reconstruction(
                             )
                             if cleaned_on_cluster:
                                 chunk = doc.chunk
+                        except _ClusterBatchAbortedError:
+                            raise
                         except Exception as e_cl_clean:
                             print(
                                 f"  [Cluster] Tie-point clean dispatch exception: {e_cl_clean}. Running locally...",
@@ -3844,6 +3844,8 @@ def run_reconstruction(
                         )
                         if cropped_on_cluster:
                             chunk = doc.chunk
+                except _ClusterBatchAbortedError:
+                    raise
                 except Exception as e_cl_cr:
                     print(f"  [Cluster] Crop dispatch exception: {e_cl_cr}. Running locally...", flush=True)
                     cropped_on_cluster = False
@@ -3917,6 +3919,8 @@ def run_reconstruction(
                     )
                     if depth_computed:
                         chunk = doc.chunk
+                except _ClusterBatchAbortedError:
+                    raise
                 except Exception as e_d_dispatch:
                     print(
                         f"  [Cluster] BuildDepthMaps dispatch exception: {e_d_dispatch}. Running locally...", flush=True
@@ -4097,6 +4101,8 @@ def run_reconstruction(
                     )
                     if pc_computed:
                         chunk = doc.chunk
+                except _ClusterBatchAbortedError:
+                    raise
                 except Exception as e_pc_disp:
                     print(
                         f"  [Cluster] BuildPointCloud dispatch exception: {e_pc_disp}. Running locally...", flush=True
@@ -4163,7 +4169,12 @@ def run_reconstruction(
                     break
             if target_obj:
                 print(f"\n[Auto-Recover] Found existing 3D mesh model on disk: {target_obj}. Re-linking...", flush=True)
-                chunk.importModel(path=target_obj, format=Metashape.ModelFormat.ModelFormatOBJ)
+                import_georef_kw = read_model_georef_for_import(target_obj, metashape_mod=Metashape)
+                chunk.importModel(
+                    path=target_obj,
+                    format=Metashape.ModelFormat.ModelFormatOBJ,
+                    **import_georef_kw,
+                )
                 chunk = _save_stage_checkpoint(psx_out)
                 if chunk.model is not None:
                     print(
@@ -4217,6 +4228,8 @@ def run_reconstruction(
                     mesh_computed = dispatch_cluster_task(t_m, f"Surface Mesh ({custom_faces:,} faces)", "mesh")
                     if mesh_computed:
                         chunk = doc.chunk
+                except _ClusterBatchAbortedError:
+                    raise
                 except Exception as e_m_disp:
                     print(f"  [Cluster] BuildModel dispatch exception: {e_m_disp}. Running locally...", flush=True)
                     mesh_computed = False
@@ -4353,7 +4366,7 @@ def run_reconstruction(
             try:
                 t_uv = Metashape.Tasks.BuildUV()
                 t_uv.mapping_mode = Metashape.MappingMode.GenericMapping
-                t_uv.page_count = eff_pages or 4
+                t_uv.page_count = eff_pages
                 t_uv.texture_size = 8192
 
                 t_t = Metashape.Tasks.BuildTexture()
@@ -4362,11 +4375,11 @@ def run_reconstruction(
                 t_t.fill_holes = fill_holes
                 t_t.ghosting_filter = ghosting_filter
 
-                tex_computed = dispatch_cluster_task(
-                    [t_uv, t_t], f"Baking {eff_pages or 16}x 8K Texture Atlas", "texture"
-                )
+                tex_computed = dispatch_cluster_task([t_uv, t_t], f"Baking {eff_pages}x 8K Texture Atlas", "texture")
                 if tex_computed:
                     chunk = doc.chunk
+            except _ClusterBatchAbortedError:
+                raise
             except Exception as e_tx_disp:
                 print(
                     f"  [Cluster] BuildUV/BuildTexture dispatch exception: {e_tx_disp}. Running locally...", flush=True
@@ -4409,6 +4422,7 @@ def run_reconstruction(
     # Step 6b: Hierarchical 3D Tiled Model (LOD / Cesium 3D Tiles)
     tiled_exported_ok = False
     tiled_export_err = ""
+    tiled_export_spec: tuple[str, Any, Any] | None = None
     if build_tiled_model:
         try:
             has_tiled = getattr(chunk, "tiled_model", None) is not None
@@ -4435,6 +4449,8 @@ def run_reconstruction(
                         )
                         if tiled_computed:
                             chunk = doc.chunk
+                    except _ClusterBatchAbortedError:
+                        raise
                     except Exception as e_tl_disp:
                         print(
                             f"  [Cluster] BuildTiledModel dispatch exception: {e_tl_disp}. Running locally...",
@@ -4463,13 +4479,23 @@ def run_reconstruction(
                 tiled_out = os.path.join(tiled_dir, "tileset.json")
             else:
                 tiled_out = os.path.join(output_dir, f"{project_name}_tiled_model{tiled_ext}")
-            print(f"\n[6b/7] [EXPORT] Exporting 3D Tiled Model to: {tiled_out}...", flush=True)
-            chunk.exportTiledModel(
-                path=tiled_out,
-                format=tiled_fmt,
-            )
-            tiled_exported_ok = True
-            print(f"  [6b/7] [EXPORT] Saved 3D Tiled Model: {tiled_out}", flush=True)
+            tiled_crs = None
+            if tiled_fmt_key == "cesium" and is_georeferenced_crs(getattr(chunk, "crs", None)):
+                try:
+                    tiled_crs = Metashape.CoordinateSystem("EPSG::4326")
+                except Exception:
+                    tiled_crs = None
+            tiled_export_spec = (tiled_out, tiled_fmt, tiled_crs)
+            if not cluster_enabled:
+                print(f"\n[6b/7] [EXPORT] Exporting 3D Tiled Model to: {tiled_out}...", flush=True)
+                tile_exp_kw: dict[str, Any] = {"path": tiled_out, "format": tiled_fmt}
+                if tiled_crs is not None:
+                    tile_exp_kw["crs"] = tiled_crs
+                chunk.exportTiledModel(**tile_exp_kw)
+                tiled_exported_ok = True
+                print(f"  [6b/7] [EXPORT] Saved 3D Tiled Model: {tiled_out}", flush=True)
+        except _ClusterBatchAbortedError:
+            raise
         except Exception as e_tile:
             tiled_export_err = f"TiledModel:{e_tile}"
             print(f"  [6b/7] [WARNING] 3D Tiled Model generation/export issue: {e_tile}. Continuing...", flush=True)
@@ -4504,6 +4530,8 @@ def run_reconstruction(
                         dem_computed = dispatch_cluster_task(t_dm, "Building Digital Elevation Model (DEM/DSM)", "dem")
                         if dem_computed:
                             chunk = doc.chunk
+                    except _ClusterBatchAbortedError:
+                        raise
                     except Exception as e_dm_disp:
                         print(f"  [Cluster] BuildDem dispatch exception: {e_dm_disp}. Running locally...", flush=True)
                         dem_computed = False
@@ -4546,11 +4574,18 @@ def run_reconstruction(
                         f"  [7b/7] [WARNING] Primary DEM export failed ({e_dem_exp}); will retry in Step 7 fallback.",
                         flush=True,
                     )
+            elif cluster_enabled and export_dem:
+                print(
+                    "  [7b/7] [INFO] DEM saved in project checkpoint; GeoTIFF export queued for Step 7 cluster batch.",
+                    flush=True,
+                )
             else:
                 print(
                     "  [7b/7] [INFO] DEM saved in project checkpoint. GeoTIFF file export skipped as requested.",
                     flush=True,
                 )
+        except _ClusterBatchAbortedError:
+            raise
         except Exception as e_dem:
             build_errors.append(f"DEM:{e_dem}")
             print(f"  [7b/7] [WARNING] DEM generation/export encountered an issue: {e_dem}. Continuing...", flush=True)
@@ -4577,6 +4612,7 @@ def run_reconstruction(
                 interval=interval_crs,
                 prevent_intersections=True,
             )
+            doc_dirty = True
             print(f"  Contour lines generated in {(time.time() - t_cnt) / 60:.2f} min.", flush=True)
 
             sh_fmt, sh_ext = SHAPES_FORMAT_MAP.get(
@@ -4647,6 +4683,8 @@ def run_reconstruction(
                         ortho_computed = dispatch_cluster_task(t_om, ortho_desc, "ortho")
                         if ortho_computed:
                             chunk = doc.chunk
+                    except _ClusterBatchAbortedError:
+                        raise
                     except Exception as e_om_disp:
                         print(
                             f"  [Cluster] BuildOrthomosaic dispatch exception: {e_om_disp}. Running locally...",
@@ -4716,12 +4754,20 @@ def run_reconstruction(
                     flush=True,
                 )
                 ortho_exported_locally = True
+            elif cluster_enabled and export_ortho:
+                print(
+                    "  [7c/7] [INFO] Orthomosaic saved in project checkpoint; "
+                    "GeoTIFF export queued for Step 7 cluster batch.",
+                    flush=True,
+                )
             else:
                 print(
                     "  [7c/7] [INFO] Orthomosaic saved in project checkpoint. "
                     "GeoTIFF file export skipped as requested.",
                     flush=True,
                 )
+        except _ClusterBatchAbortedError:
+            raise
         except Exception as e_ortho:
             build_errors.append(f"Ortho:{e_ortho}")
             print(
@@ -4741,19 +4787,16 @@ def run_reconstruction(
         _select_point_cloud_export_crs(chunk, "Point Cloud") if (export_point_cloud or export_tie_points) else None
     )
     any_model_export = export_obj or export_glb or export_fbx or export_ply or export_dxf
-    model_georef = _select_model_export_georef(chunk) if any_model_export else {}
-    if model_georef.get("crs") is not None:
+    text_georef = _select_model_export_georef(chunk, fmt_key="obj") if any_model_export else {}
+    shifted_georef = _select_model_export_georef(chunk, fmt_key="glb") if (export_glb or export_fbx) else {}
+    if text_georef.get("crs") is not None or shifted_georef.get("crs") is not None:
+        ref_crs = (text_georef or shifted_georef).get("crs")
         print(
-            f"  [Model Georef] Exporting meshes in {getattr(model_georef['crs'], 'name', 'projected CRS')} "
-            f"(shift={model_georef.get('shift')}).",
+            f"  [Model Georef] Exporting meshes in {getattr(ref_crs, 'name', 'projected CRS')} "
+            f"(text unshifted, binary shift={shifted_georef.get('shift')}).",
             flush=True,
         )
-        try:
-            from autometashape.core.crs_utils import write_model_georef_sidecar
-
-            write_model_georef_sidecar(output_dir, project_name, model_georef)
-        except Exception as exc_sidecar:
-            print(f"  [Model Georef] [WARNING] Could not write georef sidecar: {exc_sidecar}", flush=True)
+    exported_model_formats: list[str] = []
     cur_om = getattr(chunk, "orthomosaic", None)
     active_om_crs = (
         getattr(cur_om, "crs", None)
@@ -4765,6 +4808,7 @@ def run_reconstruction(
     export_ortho_res = eff_ortho_res if (eff_ortho_res > 0 and export_ortho_crs_is_metric) else 0.0
 
     cluster_exported = False
+    cluster_queued_tiled = False
     if cluster_enabled:
         try:
             export_tasks = []
@@ -4779,18 +4823,18 @@ def run_reconstruction(
 
             if export_obj and chunk.model:
                 t_obj = Metashape.Tasks.ExportModel()
-                _apply_model_georef_to_task(t_obj, model_georef)
+                _apply_model_georef_to_task(t_obj, text_georef, with_xml=True)
                 t_obj.format = Metashape.ModelFormat.ModelFormatOBJ
                 t_obj.texture_format = tex_image_fmt
                 t_obj.save_texture = has_baked_texture
                 t_obj.save_normals = True
-                t_obj.save_colors = True
+                t_obj.save_colors = not has_baked_texture
                 t_obj.path = get_cluster_export_path(obj_out)
                 export_tasks.append(t_obj)
 
             if export_glb and chunk.model:
                 t_glb = Metashape.Tasks.ExportModel()
-                _apply_model_georef_to_task(t_glb, model_georef)
+                _apply_model_georef_to_task(t_glb, shifted_georef, with_xml=False)
                 t_glb.format = Metashape.ModelFormat.ModelFormatGLTF
                 t_glb.save_texture = has_baked_texture
                 t_glb.embed_texture = has_baked_texture
@@ -4802,7 +4846,7 @@ def run_reconstruction(
             if export_fbx and chunk.model:
                 fbx_out = os.path.join(output_dir, f"{project_name}.fbx")
                 t_fbx = Metashape.Tasks.ExportModel()
-                _apply_model_georef_to_task(t_fbx, model_georef)
+                _apply_model_georef_to_task(t_fbx, shifted_georef, with_xml=False)
                 t_fbx.format = Metashape.ModelFormat.ModelFormatFBX
                 t_fbx.save_texture = has_baked_texture
                 t_fbx.save_normals = True
@@ -4813,7 +4857,7 @@ def run_reconstruction(
             if export_ply and chunk.model:
                 ply_out = os.path.join(output_dir, f"{project_name}_mesh.ply")
                 t_ply = Metashape.Tasks.ExportModel()
-                _apply_model_georef_to_task(t_ply, model_georef)
+                _apply_model_georef_to_task(t_ply, text_georef, with_xml=True)
                 t_ply.format = Metashape.ModelFormat.ModelFormatPLY
                 t_ply.save_normals = True
                 t_ply.save_colors = True
@@ -4823,11 +4867,21 @@ def run_reconstruction(
             if export_dxf and chunk.model:
                 dxf_out = os.path.join(output_dir, f"{project_name}.dxf")
                 t_dxf = Metashape.Tasks.ExportModel()
-                _apply_model_georef_to_task(t_dxf, model_georef)
+                _apply_model_georef_to_task(t_dxf, text_georef, with_xml=True)
                 t_dxf.format = Metashape.ModelFormat.ModelFormatDXF
                 t_dxf.save_normals = True
                 t_dxf.path = get_cluster_export_path(dxf_out)
                 export_tasks.append(t_dxf)
+
+            if tiled_export_spec is not None and getattr(chunk, "tiled_model", None) is not None:
+                tiled_out_c, tiled_fmt_c, tiled_crs_c = tiled_export_spec
+                t_etl = Metashape.Tasks.ExportTiledModel()
+                t_etl.format = tiled_fmt_c
+                if tiled_crs_c is not None:
+                    t_etl.crs = tiled_crs_c
+                t_etl.path = get_cluster_export_path(tiled_out_c)
+                export_tasks.append(t_etl)
+                cluster_queued_tiled = True
 
             if export_tie_points and getattr(chunk, "tie_points", None) is not None:
                 tp_out = os.path.join(output_dir, f"{project_name}_tie_points.ply")
@@ -4902,10 +4956,25 @@ def run_reconstruction(
                 )
                 if cluster_exported:
                     chunk = doc.chunk
+                    if cluster_queued_tiled:
+                        tiled_exported_ok = True
+                    if chunk.model:
+                        if export_obj:
+                            exported_model_formats.append("obj")
+                        if export_glb:
+                            exported_model_formats.append("glb")
+                        if export_fbx:
+                            exported_model_formats.append("fbx")
+                        if export_ply:
+                            exported_model_formats.append("ply")
+                        if export_dxf:
+                            exported_model_formats.append("dxf")
                     print(
                         f"  [Cluster] [OK] All {len(export_tasks)} production deliverables exported cleanly!",
                         flush=True,
                     )
+        except _ClusterBatchAbortedError:
+            raise
         except Exception as e_cl_exp:
             print(
                 f"  [Cluster] Note: cluster export delegation exception: {e_cl_exp}. Falling back to local export.",
@@ -4945,13 +5014,14 @@ def run_reconstruction(
                 embed_texture=has_baked_texture,
                 save_normals=True,
                 save_colors=True,
-                **model_georef,
+                **shifted_georef,
             )
             print(
                 f"  [7/7] [EXPORT] Saved binary GLB: {glb_out} ({os.path.getsize(glb_out) / (1024 * 1024):.2f} MB)",
                 flush=True,
             )
             export_succeeded += 1
+            exported_model_formats.append("glb")
         except Exception as e_glb:
             export_errors.append(f"GLB:{e_glb}")
             print(f"  [7/7] [WARNING] GLB export issue: {e_glb}", flush=True)
@@ -4966,14 +5036,17 @@ def run_reconstruction(
         else:
             tex_image_fmt = Metashape.ImageFormat.ImageFormatPNG
         try:
+            obj_kw = dict(text_georef)
+            if text_georef.get("crs") is not None:
+                obj_kw["save_metadata_xml"] = True
             chunk.exportModel(
                 obj_out,
                 format=Metashape.ModelFormat.ModelFormatOBJ,
                 texture_format=tex_image_fmt,
                 save_texture=has_baked_texture,
                 save_normals=True,
-                save_colors=True,
-                **model_georef,
+                save_colors=not has_baked_texture,
+                **obj_kw,
             )
             print(
                 f"  [7/7] [EXPORT] Saved Wavefront OBJ ({fmt_lower.upper()} textures): "
@@ -4981,6 +5054,7 @@ def run_reconstruction(
                 flush=True,
             )
             export_succeeded += 1
+            exported_model_formats.append("obj")
         except Exception as e_obj:
             export_errors.append(f"OBJ:{e_obj}")
             print(f"  [7/7] [WARNING] OBJ export issue: {e_obj}", flush=True)
@@ -5074,12 +5148,13 @@ def run_reconstruction(
                 save_texture=has_baked_texture,
                 save_normals=True,
                 save_colors=True,
-                **model_georef,
+                **shifted_georef,
             )
             print(
                 f"  [7/7] [EXPORT] Saved FBX: {fbx_out} ({os.path.getsize(fbx_out) / (1024 * 1024):.2f} MB)", flush=True
             )
             export_succeeded += 1
+            exported_model_formats.append("fbx")
         except Exception as e_fbx:
             export_errors.append(f"FBX:{e_fbx}")
             print(f"  [7/7] [WARNING] FBX export issue: {e_fbx}", flush=True)
@@ -5089,17 +5164,21 @@ def run_reconstruction(
         ply_out = os.path.join(output_dir, f"{project_name}_mesh.ply")
         print(f"  [7/7] [EXPORT] Exporting Stanford PLY to: {ply_out}...", flush=True)
         try:
+            ply_kw = dict(text_georef)
+            if text_georef.get("crs") is not None:
+                ply_kw["save_metadata_xml"] = True
             chunk.exportModel(
                 ply_out,
                 format=Metashape.ModelFormat.ModelFormatPLY,
                 save_normals=True,
                 save_colors=True,
-                **model_georef,
+                **ply_kw,
             )
             print(
                 f"  [7/7] [EXPORT] Saved PLY: {ply_out} ({os.path.getsize(ply_out) / (1024 * 1024):.2f} MB)", flush=True
             )
             export_succeeded += 1
+            exported_model_formats.append("ply")
         except Exception as e_ply:
             export_errors.append(f"PLY:{e_ply}")
             print(f"  [7/7] [WARNING] PLY export issue: {e_ply}", flush=True)
@@ -5109,14 +5188,39 @@ def run_reconstruction(
         dxf_out = os.path.join(output_dir, f"{project_name}.dxf")
         print(f"  [7/7] [EXPORT] Exporting AutoCAD DXF to: {dxf_out}...", flush=True)
         try:
-            chunk.exportModel(dxf_out, format=Metashape.ModelFormat.ModelFormatDXF, save_normals=True, **model_georef)
+            dxf_kw = dict(text_georef)
+            if text_georef.get("crs") is not None:
+                dxf_kw["save_metadata_xml"] = True
+            chunk.exportModel(dxf_out, format=Metashape.ModelFormat.ModelFormatDXF, save_normals=True, **dxf_kw)
             print(
                 f"  [7/7] [EXPORT] Saved DXF: {dxf_out} ({os.path.getsize(dxf_out) / (1024 * 1024):.2f} MB)", flush=True
             )
             export_succeeded += 1
+            exported_model_formats.append("dxf")
         except Exception as e_dxf:
             export_errors.append(f"DXF:{e_dxf}")
             print(f"  [7/7] [WARNING] DXF export issue: {e_dxf}", flush=True)
+
+    if (
+        (not cluster_exported)
+        and tiled_export_spec is not None
+        and (not tiled_exported_ok)
+        and (not tiled_export_err)
+        and getattr(chunk, "tiled_model", None) is not None
+    ):
+        export_attempted += 1
+        tiled_out_fb, tiled_fmt_fb, tiled_crs_fb = tiled_export_spec
+        try:
+            tile_fb_kw: dict[str, Any] = {"path": tiled_out_fb, "format": tiled_fmt_fb}
+            if tiled_crs_fb is not None:
+                tile_fb_kw["crs"] = tiled_crs_fb
+            chunk.exportTiledModel(**tile_fb_kw)
+            tiled_exported_ok = True
+            export_succeeded += 1
+            print(f"  [6b/7] [EXPORT] Saved 3D Tiled Model (fallback): {tiled_out_fb}", flush=True)
+        except Exception as e_tile_fb:
+            export_errors.append(f"TiledModel:{e_tile_fb}")
+            print(f"  [6b/7] [WARNING] TiledModel fallback export issue: {e_tile_fb}", flush=True)
 
     if (not cluster_exported) and export_tie_points and chunk.tie_points:
         export_attempted += 1
@@ -5247,11 +5351,26 @@ def run_reconstruction(
             f"Incomplete local deliverable export ({export_succeeded}/{export_attempted} succeeded): "
             f"{'; '.join(export_errors)}"
         )
+    if exported_model_formats and (text_georef.get("crs") is not None or shifted_georef.get("crs") is not None):
+        try:
+            write_model_georef_sidecar(
+                output_dir,
+                project_name,
+                text_georef or shifted_georef,
+                exported_formats=exported_model_formats,
+                shifted_georef=shifted_georef,
+            )
+        except Exception as exc_sidecar:
+            print(f"  [Model Georef] [WARNING] Could not write georef sidecar: {exc_sidecar}", flush=True)
+
     if build_errors:
         raise RuntimeError(f"Requested deliverable build stage(s) failed: {'; '.join(build_errors)}")
 
-    chunk = _save_stage_checkpoint(psx_out)
-    print(f"  [7/7] [EXPORT] Saved Metashape Pro Native Project: {psx_out}", flush=True)
+    if doc_dirty or not os.path.isfile(psx_out):
+        chunk = _save_stage_checkpoint(psx_out)
+        print(f"  [7/7] [EXPORT] Saved Metashape Pro Native Project: {psx_out}", flush=True)
+    else:
+        print(f"  [7/7] [EXPORT] Reusing unchanged Metashape Pro Native Project: {psx_out}", flush=True)
 
     # Clean up obsolete building_reconstruction.psx and its .files directory if present
     if legacy_psx != psx_out:

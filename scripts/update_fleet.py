@@ -33,6 +33,7 @@ from autometashape.cluster.hardware import find_metashape_path, get_primary_lan_
 from autometashape.cluster.updater import (
     DEFAULT_REPO_ARCHIVE_URL,
     _extract_host_ip,
+    is_coordinator_worker,
     list_online_workers,
     update_all_workers_parallel,
     update_remote_worker,
@@ -104,6 +105,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=90.0,
         help="Maximum timeout in seconds per worker update batch",
+    )
+    parser.add_argument(
+        "--include-coordinator",
+        action="store_true",
+        default=False,
+        help="Include the local coordinator host worker in canary or --node all rollouts",
     )
     parser.add_argument(
         "--no-reexec",
@@ -194,21 +201,52 @@ def main() -> int:
         # Resolve target nodes
         targets = []
         target_arg = args.node.strip()
+        eligible_workers = (
+            list(online_workers)
+            if args.include_coordinator
+            else [w for w in online_workers if not is_coordinator_worker(w)]
+        )
+        excluded_count = len(online_workers) - len(eligible_workers)
         if not target_arg or target_arg.lower() == "canary":
-            # Default to single canary node
-            targets = [online_workers[0]]
+            if excluded_count:
+                print(
+                    f"[Coordinator Gate] Excluded {excluded_count} coordinator host worker(s) "
+                    "(pass --include-coordinator to include)."
+                )
+            if not eligible_workers:
+                print(
+                    "[ERROR] Only coordinator host worker(s) are online; cannot run remote canary without "
+                    "--include-coordinator.",
+                    file=sys.stderr,
+                )
+                return 1
+            # Default to single remote canary node
+            targets = [eligible_workers[0]]
             print(
                 f"[Canary Protocol] Selected single canary node: {targets[0].get('hostname')} (ID={targets[0].get('worker_id')})"
             )
         elif target_arg.lower() == "all":
-            print(f"[Fleet Update] Updating all {len(online_workers)} connected worker node(s) in parallel...")
+            if excluded_count:
+                print(
+                    f"[Coordinator Gate] Excluded {excluded_count} coordinator host worker(s) from --node all "
+                    "(pass --include-coordinator to include)."
+                )
+            if not eligible_workers:
+                print(
+                    "[ERROR] No eligible remote workers connected (coordinator excluded; "
+                    "pass --include-coordinator to update the coordinator host).",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"[Fleet Update] Updating {len(eligible_workers)} eligible worker node(s) in parallel...")
             results = update_all_workers_parallel(
                 client=client,
-                shared_root=args.root,
+                shared_root=root_val,
                 repo_url=args.repo_url,
                 timeout=args.timeout,
                 restart=not args.no_restart,
                 force=args.force,
+                exclude_coordinator=not args.include_coordinator,
             )
             success_count = 0
             fail_count = 0
@@ -308,7 +346,7 @@ def main() -> int:
             res = update_remote_worker(
                 client=client,
                 worker_id_or_name=target_key,
-                shared_root=args.root,
+                shared_root=root_val,
                 repo_url=args.repo_url,
                 timeout=args.timeout,
                 restart=not args.no_restart,

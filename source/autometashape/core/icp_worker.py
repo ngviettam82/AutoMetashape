@@ -352,10 +352,16 @@ def run_icp(
         stride = max(1, len(src_c) // 3500)
         src_q_rel = src_rel[::stride]
         sn_q = sn_c[::stride]
+    # Stage 1 grid search runs thousands of tight queries on <=3.5k-pt clouds: single-threaded
+    # cKDTree.query avoids repeated Win32 C++ worker-pool spawn/join synchronization overhead.
+    if len(src_rel) > 3500:
+        stride_1a = max(1, len(src_rel) // 3500)
+        src_q_rel = src_rel[::stride_1a]
+        sn_q = sn_c[::stride_1a]
     else:
         src_q_rel = src_rel
         sn_q = sn_c
-    q_workers = -1 if len(src_q_rel) >= 500 else 1
+    q_workers = 1
 
     def _coarse_normal_score(dists: np.ndarray, idxs: np.ndarray, rot_norms: np.ndarray, cut: float) -> float:
         inl = dists < cut
@@ -522,10 +528,13 @@ def run_icp(
     scale_curr = 1.0
     s_fin_cached = src_clean
     t_fin_cached = tgt_clean
-    for voxel, max_dist, loss_kind, loss_k, do_scale in stage2_schedule:
+    for s2_idx, (voxel, max_dist, loss_kind, loss_k, do_scale) in enumerate(stage2_schedule):
         if voxel <= fine_voxel * 1.02:
             s_ds = src_clean
             t_ds = tgt_clean
+        elif s2_idx == 0:
+            s_ds = s_l1
+            t_ds = t_l1
         else:
             s_ds = src_clean.voxel_down_sample(voxel)
             t_ds = tgt_clean.voxel_down_sample(voxel)
@@ -656,24 +665,27 @@ def run_icp(
                 t_cand[:3, :3] = scale_curr * reg_col.transformation[:3, :3]
                 t_cand[:3, 3] = reg_col.transformation[:3, 3]
 
+                p_tr_cur = (sp_f @ t_curr[:3, :3].T) + t_curr[:3, 3]
                 d_ov_ref, _ = tt_f.query(
-                    (sp_f @ t_curr[:3, :3].T) + t_curr[:3, 3],
+                    p_tr_cur,
                     distance_upper_bound=0.50,
                     workers=-1,
                 )
                 in_ov = d_ov_ref < 0.50
-                sp_eval = sp_f[in_ov] if int(np.sum(in_ov)) >= 100 else sp_f
-                d_cur, _ = tt_f.query(
-                    (sp_eval @ t_curr[:3, :3].T) + t_curr[:3, 3],
-                    distance_upper_bound=eval_r,
-                    workers=-1,
-                )
+                if int(np.sum(in_ov)) >= 100:
+                    sp_eval = sp_f[in_ov]
+                    d_cur = d_ov_ref[in_ov]
+                    v_cur = d_cur < eval_r
+                else:
+                    sp_eval = sp_f
+                    v_cur = d_ov_ref < eval_r
+                    d_cur = d_ov_ref
                 d_cnd, _ = tt_f.query(
                     (sp_eval @ t_cand[:3, :3].T) + t_cand[:3, 3],
                     distance_upper_bound=eval_r,
                     workers=-1,
                 )
-                v_cur, v_cnd = d_cur < eval_r, d_cnd < eval_r
+                v_cnd = d_cnd < eval_r
                 rmse_cur = float(np.sqrt(np.mean(d_cur[v_cur] ** 2))) if np.any(v_cur) else 999.0
                 rmse_cnd = float(np.sqrt(np.mean(d_cnd[v_cnd] ** 2))) if np.any(v_cnd) else 999.0
                 fit_cur, fit_cnd = float(np.mean(v_cur)), float(np.mean(v_cnd))
@@ -701,16 +713,18 @@ def run_icp(
     r_fin = t_curr[:3, :3] / scale_curr
     sp_tr = (sp_f @ t_curr[:3, :3].T) + t_curr[:3, 3]
     sn_tr = sn_f @ r_fin.T
-    dd, idx_f = tt_f.query(sp_tr, distance_upper_bound=eval_r, workers=-1)
-    valid = dd < eval_r
+    # Single 1.0m KDTree query yields both the 15cm/eval_r mask and 1.0m overlap mask.
+    d_ov, ov_idx = tt_f.query(sp_tr, distance_upper_bound=1.0, workers=-1)
+    in_ov_3d = d_ov < 1.0
+    valid = d_ov < eval_r
+    dd = d_ov
+    idx_f = ov_idx
     inlier_count_15cm = int(np.sum(valid))
     fitness = float(np.mean(valid))
     rmse_15 = float(np.sqrt(np.mean(dd[valid] ** 2))) if np.any(valid) else 999.0
     med_15 = float(np.median(dd[valid])) if np.any(valid) else 999.0
 
     # Symmetric 3D overlap-zone fitness & normal consistency
-    d_ov, ov_idx = tt_f.query(sp_tr, distance_upper_bound=1.0, workers=-1)
-    in_ov_3d = d_ov < 1.0
     overlap_count = int(np.sum(in_ov_3d))
     overlap_fraction = float(overlap_count) / max(1, len(sp_tr))
     overlap_fitness_15cm = float(np.mean(valid[in_ov_3d])) if overlap_count >= 100 else 0.0

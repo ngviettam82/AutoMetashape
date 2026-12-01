@@ -368,13 +368,12 @@ def _infer_expected_assets_from_batch(
     if result_dir and os.path.isdir(result_dir):
         norm_proj = unicodedata.normalize("NFC", proj_name).lower() if proj_name else ""
         try:
-            names = sorted(os.listdir(result_dir))
+            with os.scandir(result_dir) as it:
+                names = sorted(entry.name for entry in it if entry.is_file(follow_symlinks=True))
         except OSError:
             names = []
         mtl_ref_tifs = _collect_mtl_referenced_textures(result_dir, names)
         for fname in names:
-            if not os.path.isfile(os.path.join(result_dir, fname)):
-                continue
             low = unicodedata.normalize("NFC", fname).lower()
             if norm_proj and not (
                 low.startswith(norm_proj + ".") or low.startswith(norm_proj + "_") or low.startswith(norm_proj + "-")
@@ -438,7 +437,11 @@ def verify_deliverables(
         return {"intact": False, "reason": "Directory does not exist"}
 
     escaped_dir = glob.escape(result_dir)
-    all_entries = sorted(f for f in os.listdir(result_dir) if os.path.isfile(os.path.join(result_dir, f)))
+    try:
+        with os.scandir(result_dir) as it:
+            all_entries = sorted(entry.name for entry in it if entry.is_file(follow_symlinks=True))
+    except OSError:
+        all_entries = []
     entries_by_low = {unicodedata.normalize("NFC", f).lower(): f for f in all_entries}
 
     proj_low = unicodedata.normalize("NFC", proj_name).lower() if proj_name else ""
@@ -1030,11 +1033,11 @@ def execute_audit(
             prio_str = str(b.get("priority") if b.get("priority") is not None else 0)
             bpath = b.get("path", "") or ""
             pname, rdir = _resolve_batch_project_target(bpath, result_storage_paths)
-            # Match worker hostname
-            assigned_w = next(
-                (str(w.get("hostname") or "unassigned") for w in active_workers if w.get("batch_id") == bid),
-                "unassigned",
+            # Match all worker hostnames currently assigned to this batch
+            matching_workers = sorted(
+                {str(w.get("hostname") or "unassigned") for w in active_workers if w.get("batch_id") == bid}
             )
+            assigned_w = ", ".join(matching_workers) if matching_workers else "unassigned"
             stage = "executing"
             stage_desc = ""
             # Inspect sidecar strictly under Result storage roots

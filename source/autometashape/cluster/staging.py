@@ -224,7 +224,15 @@ def _is_linux_tmpfs_path(path: str) -> bool:
         return False
 
 
-def get_optimal_local_scratch_dir(min_free_gb: float = 100.0) -> str:
+_SCRATCH_DIR_CACHE: dict[tuple[float, str], str] = {}
+
+
+def clear_scratch_dir_cache() -> None:
+    """Clear the cached scratch directory resolution (useful in tests and hot-plug scenarios)."""
+    _SCRATCH_DIR_CACHE.clear()
+
+
+def get_optimal_local_scratch_dir(min_free_gb: float = 100.0, use_cache: bool = False) -> str:
     """Dynamically discover and prepare the highest-capacity fast local drive for scratch data.
 
     Prioritizes fast non-system drives (e.g. D:, E:, G:) with the highest available free
@@ -233,12 +241,20 @@ def get_optimal_local_scratch_dir(min_free_gb: float = 100.0) -> str:
 
     Args:
         min_free_gb: Minimum desired free space threshold in gigabytes (default: 100.0 GB).
+        use_cache: When True, reuse the previously verified writable scratch path for
+            identical ``(min_free_gb, AUTOMETASHAPE_SCRATCH_DIR)`` inputs.
 
     Returns:
         Absolute normalized path to verified, writable local scratch directory.
     """
-    candidate_dirs: list[str] = []
     env_scratch = os.environ.get("AUTOMETASHAPE_SCRATCH_DIR", "").strip()
+    cache_key = (float(min_free_gb), env_scratch)
+    if use_cache and cache_key in _SCRATCH_DIR_CACHE:
+        cached = _SCRATCH_DIR_CACHE[cache_key]
+        if os.path.isdir(cached):
+            return cached
+
+    candidate_dirs: list[str] = []
     if env_scratch:
         candidate_dirs.append(os.path.normpath(env_scratch))
 
@@ -312,12 +328,19 @@ def get_optimal_local_scratch_dir(min_free_gb: float = 100.0) -> str:
             if os.path.isfile(probe_file):
                 os.remove(probe_file)
             if len(candidate_dir) >= 2 and candidate_dir[1] == ":":
-                return candidate_dir
-            return os.path.abspath(candidate_dir)
+                selected = candidate_dir
+            else:
+                selected = os.path.abspath(candidate_dir)
+            if use_cache:
+                _SCRATCH_DIR_CACHE[cache_key] = selected
+            return selected
         except Exception:
             continue
 
-    return os.path.abspath(tempfile.gettempdir())
+    selected_fallback = os.path.abspath(tempfile.gettempdir())
+    if use_cache:
+        _SCRATCH_DIR_CACHE[cache_key] = selected_fallback
+    return selected_fallback
 
 
 def get_psx_files_dir(psx_path: str) -> str:
@@ -639,14 +662,81 @@ def _calc_staged_payload_bytes(local_stage_dir: str) -> int:
     return total
 
 
-def _is_same_physical_dir(dir_a: str, dir_b: str) -> bool:
-    """Return True if ``dir_a`` and ``dir_b`` refer to the same physical directory (including symlinks/junctions)."""
+def _resolve_local_smb_unc(path: str) -> str:
+    """Resolve a loopback/local-host Windows SMB UNC path to its local filesystem target."""
+    if sys.platform != "win32" or not isinstance(path, str):
+        return path
+    raw = path.strip()
+    if not raw:
+        return path
+    norm_fwd = raw.replace("\\", "/")
+    if norm_fwd.startswith("//?/UNC/"):
+        norm_fwd = "//" + norm_fwd[8:]
+    elif norm_fwd.startswith("//?/"):
+        return path
+    if not norm_fwd.startswith("//"):
+        return path
+    parts = [p for p in norm_fwd.split("/") if p]
+    if len(parts) < 2:
+        return path
+    host_l = parts[0].lower()
+    share_l = parts[1].lower()
+    rest = parts[2:]
+
+    local_names = {"localhost", "127.0.0.1", "::1"}
+    for cand in (os.environ.get("COMPUTERNAME"), socket.gethostname()):
+        if cand:
+            cl = cand.strip().lower()
+            local_names.add(cl)
+            local_names.add(cl.split(".", 1)[0])
+    if host_l not in local_names:
+        try:
+            _, _, ip_list = socket.gethostbyname_ex(socket.gethostname())
+            local_names.update(ip.lower() for ip in ip_list if ip)
+        except OSError:
+            pass
+    if host_l not in local_names:
+        return path
+
     try:
-        if os.path.exists(dir_a) and os.path.exists(dir_b) and os.path.samefile(dir_a, dir_b):
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Services\LanmanServer\Shares",
+        ) as key:
+            idx = 0
+            while True:
+                try:
+                    val_name, val_data, _ = winreg.EnumValue(key, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if str(val_name).strip().lower() != share_l:
+                    continue
+                if isinstance(val_data, (list, tuple)):
+                    for item in val_data:
+                        s_item = str(item)
+                        if s_item.lower().startswith("path="):
+                            share_root = s_item.split("=", 1)[1].strip()
+                            if share_root:
+                                resolved = os.path.join(share_root, *rest) if rest else share_root
+                                return os.path.normpath(resolved)
+    except OSError:
+        pass
+    return path
+
+
+def _is_same_physical_dir(dir_a: str, dir_b: str) -> bool:
+    """Return True if ``dir_a`` and ``dir_b`` refer to the same physical directory (including local SMB shares)."""
+    res_a = _resolve_local_smb_unc(dir_a)
+    res_b = _resolve_local_smb_unc(dir_b)
+    try:
+        if os.path.exists(res_a) and os.path.exists(res_b) and os.path.samefile(res_a, res_b):
             return True
     except OSError:
         pass
-    return os.path.normcase(os.path.realpath(dir_a)) == os.path.normcase(os.path.realpath(dir_b))
+    return os.path.normcase(os.path.realpath(res_a)) == os.path.normcase(os.path.realpath(res_b))
 
 
 def _is_transient_win_lock_error(exc: OSError) -> bool:
@@ -1077,16 +1167,22 @@ def sync_staged_project_to_network(
     uniq_tag = f"{host_tag}_{os.getpid()}"
 
     try:
-        # Pre-check target filesystem capacity before overwriting or staging large payloads
+        # Pre-check target filesystem capacity before overwriting or staging large payloads.
+        # Atomic sibling directory swap (.sync_new_*) temporarily holds both old and new trees.
         needed_bytes = _calc_staged_payload_bytes(local_stage_dir)
-        if needed_bytes > 0:
+        has_existing_dir = any(
+            os.path.isdir(os.path.join(local_stage_dir, it)) and os.path.isdir(os.path.join(target_network_dir, it))
+            for it in os.listdir(local_stage_dir)
+        )
+        required_bytes = (needed_bytes * 2) if has_existing_dir else needed_bytes
+        if required_bytes > 0:
             try:
                 free_bytes = shutil.disk_usage(target_network_dir).free
-                if free_bytes < needed_bytes:
+                if free_bytes < required_bytes:
                     raise OSError(
                         errno.ENOSPC,
                         f"Insufficient free space on '{target_network_dir}' "
-                        f"(need {needed_bytes} B, free {free_bytes} B)",
+                        f"(need {required_bytes} B, free {free_bytes} B)",
                     )
             except OSError as e_du:
                 if _is_disk_full_error(e_du):
@@ -1142,15 +1238,13 @@ def sync_staged_project_to_network(
                         raise
                     try:
                         _replace_with_retry(tmp_file, d_path)
-                    except OSError as e_rep:
+                    except OSError:
                         if os.path.isfile(tmp_file):
                             try:
                                 os.remove(tmp_file)
                             except OSError:
                                 pass
-                        if _is_disk_full_error(e_rep):
-                            raise
-                        shutil.copy2(s_path, d_path)
+                        raise
 
         # 2. Publish .psx manifest(s) LAST via atomic temp replace so .psx never points at partial .files
         for item in psx_items:

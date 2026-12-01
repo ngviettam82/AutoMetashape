@@ -124,13 +124,19 @@ class TestDeliverableVerification(unittest.TestCase):
 
         valid_glb = os.path.join(self.test_dir, "valid.glb")
         invalid_glb = os.path.join(self.test_dir, "invalid.glb")
+        null_chunk_glb = os.path.join(self.test_dir, "null_chunk.glb")
 
-        payload = b"\x00" * 1200
+        json_body = b'{"asset":{"version":"2.0"}}' + (b" " * 1200)
         with open(valid_glb, "wb") as f:
-            f.write(struct.pack("<4sII", b"glTF", 2, 12 + len(payload)) + payload)
+            f.write(struct.pack("<4sII", b"glTF", 2, 20 + len(json_body)))
+            f.write(struct.pack("<I4s", len(json_body), b"JSON") + json_body)
 
         with open(invalid_glb, "wb") as f:
             f.write(b"CORR" + b"\x00" * 1200)
+
+        null_body = b"\x00" * 1200
+        with open(null_chunk_glb, "wb") as f:
+            f.write(struct.pack("<4sII", b"glTF", 2, 12 + len(null_body)) + null_body)
 
         ok_valid, _ = verify_glb_model(valid_glb, min_size_bytes=500)
         self.assertTrue(ok_valid)
@@ -138,6 +144,10 @@ class TestDeliverableVerification(unittest.TestCase):
         ok_invalid, errs = verify_glb_model(invalid_glb, min_size_bytes=500)
         self.assertFalse(ok_invalid)
         self.assertTrue(any("magic header" in e.lower() for e in errs))
+
+        ok_null, null_errs = verify_glb_model(null_chunk_glb, min_size_bytes=500)
+        self.assertFalse(ok_null)
+        self.assertTrue(any("json chunk" in e.lower() for e in null_errs))
 
     def test_verify_geotiff(self) -> None:
         """Verify GeoTIFF raster header validation."""
@@ -195,9 +205,10 @@ class TestDeliverableVerification(unittest.TestCase):
         import struct
 
         # Populate full valid deliverables package
-        glb_body = b"\x00" * 2000
+        glb_body = b'{"asset":{"version":"2.0"}}' + (b" " * 2000)
         with open(os.path.join(self.test_dir, "Survey_0167.glb"), "wb") as f:
-            f.write(struct.pack("<4sII", b"glTF", 2, 12 + len(glb_body)) + glb_body)
+            f.write(struct.pack("<4sII", b"glTF", 2, 20 + len(glb_body)))
+            f.write(struct.pack("<I4s", len(glb_body), b"JSON") + glb_body)
 
         with open(os.path.join(self.test_dir, "Survey_0167_dem.tif"), "wb") as f:
             f.write(_minimal_tiff(64, 64, min_len=2000))

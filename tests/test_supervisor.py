@@ -26,6 +26,21 @@ from autometashape.cluster.supervisor import (
 )
 
 
+def _make_valid_glb_bytes() -> bytes:
+    """Build a minimal structurally valid GLB v2 byte container (>= 1000 B) for verification tests."""
+    json_payload = b'{"asset":{"version":"2.0"}}'
+    json_payload += b" " * ((4 - len(json_payload) % 4) % 4)
+    bin_payload = b"\x00" * 1024
+    total_len = 12 + 8 + len(json_payload) + 8 + len(bin_payload)
+    return (
+        struct.pack("<4sII", b"glTF", 2, total_len)
+        + struct.pack("<I4s", len(json_payload), b"JSON")
+        + json_payload
+        + struct.pack("<I4s", len(bin_payload), b"BIN\x00")
+        + bin_payload
+    )
+
+
 class TestClusterSupervisor(unittest.TestCase):
     """Defends autonomous cluster queue supervision, storage exhaustion protection, and queue chaining."""
 
@@ -111,7 +126,7 @@ class TestClusterSupervisor(unittest.TestCase):
             # Create output folder and dummy valid GLB
             os.makedirs(j.output_dir, exist_ok=True)
             with open(os.path.join(j.output_dir, f"{j.project_name}.glb"), "wb") as f:
-                f.write(struct.pack("<4sII", b"glTF", 2, 2012) + b"\x00" * 2000)
+                f.write(_make_valid_glb_bytes())
 
             # Create dummy scratch staging folder
             staged_folder = os.path.join(scratch_dir, f"{j.project_name}_local_stage")
@@ -256,7 +271,7 @@ class TestClusterSupervisor(unittest.TestCase):
         def mock_execute(j: QueueJob):
             os.makedirs(j.output_dir, exist_ok=True)
             with open(os.path.join(j.output_dir, f"{j.project_name}.glb"), "wb") as f:
-                f.write(struct.pack("<4sII", b"glTF", 2, 2012) + b"\x00" * 2000)
+                f.write(_make_valid_glb_bytes())
 
             staged_folder = os.path.join(scratch_dir, f"{j.project_name}_local_stage")
             os.makedirs(staged_folder, exist_ok=True)
@@ -315,7 +330,7 @@ class TestClusterSupervisor(unittest.TestCase):
         def mock_execute(j: QueueJob):
             os.makedirs(j.output_dir, exist_ok=True)
             with open(os.path.join(j.output_dir, f"{j.project_name}.glb"), "wb") as f:
-                f.write(struct.pack("<4sII", b"glTF", 2, 2012) + b"\x00" * 2000)
+                f.write(_make_valid_glb_bytes())
 
         with patch("shutil.disk_usage", side_effect=mock_disk_usage):
             summary = supervisor.run_queue(execute_fn=mock_execute)

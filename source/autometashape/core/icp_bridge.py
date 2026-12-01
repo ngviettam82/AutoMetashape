@@ -480,6 +480,8 @@ def ensure_bridge_runtime(
     )
 
     # 2. Check shared NAS bundle manifest and auto-provision into local cache if needed
+    inspected_manifest_shas: set[str] = set()
+    saw_invalid_manifest = False
     for bundle_dir in _candidate_bundle_dirs(network_path, images_dir, output_dir):
         manifest_path = os.path.join(bundle_dir, "manifest.json")
         if not os.path.isfile(manifest_path):
@@ -494,19 +496,24 @@ def ensure_bridge_runtime(
             py_rel = str(manifest.get("python_relpath", "python.exe")).strip()
             expected_sha = str(manifest.get("sha256", "")).strip().lower()
         except Exception as exc:
+            saw_invalid_manifest = True
             print(f"  [ICP Runtime] Warning: unreadable manifest at {manifest_path}: {exc}", flush=True)
             continue
 
         if expected_sha and not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            saw_invalid_manifest = True
             print(f"  [ICP Runtime] [WARNING] Invalid sha256 format in {manifest_path}; skipping.", flush=True)
             continue
         if not expected_sha and not allow_unverified:
+            saw_invalid_manifest = True
             print(
                 f"  [ICP Runtime] [WARNING] Refusing unverified runtime manifest without sha256 at {manifest_path} "
                 "(set AUTOMETASHAPE_ALLOW_UNVERIFIED_BRIDGE=1 to override).",
                 flush=True,
             )
             continue
+        if expected_sha:
+            inspected_manifest_shas.add(expected_sha)
 
         zip_path = _resolve_contained_relpath(bundle_dir, filename)
         if zip_path is None:
@@ -595,12 +602,26 @@ def ensure_bridge_runtime(
             print(f"  [ICP Runtime] [WARNING] Provisioning failed ({exc}).", flush=True)
             shutil.rmtree(stage_dir, ignore_errors=True)
 
-    # 3. Fallback: any already-cached verified runtime in local cache_base (cross-platform)
-    if os.path.isdir(cache_base):
+    # 3. Fallback: already-cached verified runtime in local cache_base (must pass SHA-256 marker verification)
+    if os.path.isdir(cache_base) and (not saw_invalid_manifest or inspected_manifest_shas or allow_unverified):
         for entry in sorted(os.listdir(cache_base), reverse=True):
             if entry.startswith(f"{_DEFAULT_RUNTIME_DIRNAME}_v"):
+                rt_dir = os.path.join(cache_base, entry)
+                if not allow_unverified:
+                    m_file = os.path.join(rt_dir, ".provisioned_sha256")
+                    if not os.path.isfile(m_file):
+                        continue
+                    try:
+                        with open(m_file, "r", encoding="utf-8") as mf:
+                            cached_sha = mf.read().strip().lower()
+                    except OSError:
+                        continue
+                    if not re.fullmatch(r"[0-9a-f]{64}", cached_sha):
+                        continue
+                    if inspected_manifest_shas and cached_sha not in inspected_manifest_shas:
+                        continue
                 for py_sub in ("python.exe", os.path.join("bin", "python3"), os.path.join("bin", "python")):
-                    cand = os.path.join(cache_base, entry, py_sub)
+                    cand = os.path.join(rt_dir, py_sub)
                     if _verify_bridge_python(cand):
                         return cand
 
@@ -1111,6 +1132,7 @@ def bridge_disconnected_islands(
     min_island_cams: int = 12,
     run_gradual_selection: bool = False,
     adaptive_fitting: bool = False,
+    save_after_merge: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Register disconnected overlapping islands and unaligned close-range clusters via CPU Open3D ICP.
 
@@ -2142,7 +2164,7 @@ def bridge_disconnected_islands(
             )
             final_chunk = ch_main
 
-        if psx_out:
+        if psx_out and save_after_merge:
             try:
                 doc.save(psx_out)
                 final_chunk = getattr(doc, "chunk", None) or (

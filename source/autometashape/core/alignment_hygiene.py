@@ -675,6 +675,18 @@ def compute_block_backbone_score(
     return (math.sqrt(float(n_cams)), 1, n_cams, False)
 
 
+def _call_gps_residual_vec(
+    chunk: Any,
+    camera: Any,
+    crs: Any = None,
+) -> tuple[float, float, float, float] | None:
+    """Call _compute_camera_gps_residual_vec with cached CRS, falling back to 2-arg mocks in tests."""
+    try:
+        return _compute_camera_gps_residual_vec(chunk, camera, crs=crs)
+    except TypeError:
+        return _compute_camera_gps_residual_vec(chunk, camera)
+
+
 def _evaluate_island_rigidity(
     chunk: Any,
     comp_keys: list[int],
@@ -683,18 +695,23 @@ def _evaluate_island_rigidity(
     max_internal_dxy_spread_m: float = 8.0,
     strong_adj: dict[int, list[int]] | None = None,
     multi_island: bool = False,
+    vec_cache: dict[int, tuple[float, float, float, float]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate internal GPS residual consistency and rigidity for a connected camera block."""
+    crs = get_camera_crs(chunk)
     vec_by_k: dict[int, tuple[float, float, float, float]] = {}
     for k in comp_keys:
+        if vec_cache is not None and k in vec_cache:
+            vec_by_k[k] = vec_cache[k]
+            continue
         cam = by_key.get(k)
         if cam is None:
             continue
-        vec = _compute_camera_gps_residual_vec(chunk, cam)
+        vec = _call_gps_residual_vec(chunk, cam, crs=crs)
         if vec is not None:
             vec_by_k[k] = vec
-
-    crs = get_camera_crs(chunk)
+            if vec_cache is not None:
+                vec_cache[k] = vec
     if vec_by_k:
         dxs = [v[0] for v in vec_by_k.values()]
         dys = [v[1] for v in vec_by_k.values()]
@@ -1147,23 +1164,27 @@ def normalize_flight_takeoff_z0(
     }
 
 
-def _compute_camera_gps_residual_vec(chunk: Any, camera: Any) -> tuple[float, float, float, float] | None:
+def _compute_camera_gps_residual_vec(
+    chunk: Any,
+    camera: Any,
+    crs: Any = None,
+) -> tuple[float, float, float, float] | None:
     """Return ``(dX_m, dY_m, dZ_m, dXY_m)`` between estimated camera position and GPS reference."""
     if not getattr(camera, "transform", None) or not getattr(camera, "enabled", True):
         return None
     ref = getattr(camera, "reference", None)
     if ref is None or not getattr(ref, "enabled", True) or getattr(ref, "location", None) is None:
         return None
-    crs = get_camera_crs(chunk)
+    eff_crs = crs if crs is not None else get_camera_crs(chunk)
     transform = getattr(chunk, "transform", None)
     matrix = getattr(transform, "matrix", None) if transform is not None else None
-    if crs is None or matrix is None or getattr(camera, "center", None) is None:
+    if eff_crs is None or matrix is None or getattr(camera, "center", None) is None:
         return None
     try:
         ref_loc = ref.location
-        est = crs.project(matrix.mulp(camera.center))
+        est = eff_crs.project(matrix.mulp(camera.center))
         enu = delta_to_local_enu_m(
-            crs,
+            eff_crs,
             (float(est.x), float(est.y), float(est.z)),
             (float(ref_loc.x), float(ref_loc.y), float(ref_loc.z)),
         )
@@ -1372,8 +1393,9 @@ def _side_has_regime_discontinuity(
             return f"alt_diff={dz_alt:.1f}m"
 
     # 4. Signed GPS residual jump across the hinge (relaxed slope tolerance when bridge_weight >= 35)
-    ra_vecs = [v for k in side_a if (v := _compute_camera_gps_residual_vec(chunk, by_key[k])) is not None]
-    rb_vecs = [v for k in side_b if (v := _compute_camera_gps_residual_vec(chunk, by_key[k])) is not None]
+    res_crs = get_camera_crs(chunk)
+    ra_vecs = [v for k in side_a if (v := _call_gps_residual_vec(chunk, by_key[k], crs=res_crs)) is not None]
+    rb_vecs = [v for k in side_b if (v := _call_gps_residual_vec(chunk, by_key[k], crs=res_crs)) is not None]
     if len(ra_vecs) >= 3 and len(rb_vecs) >= 3:
         dx_diff = _median([v[0] for v in ra_vecs]) - _median([v[0] for v in rb_vecs])
         dy_diff = _median([v[1] for v in ra_vecs]) - _median([v[1] for v in rb_vecs])
@@ -1943,6 +1965,7 @@ def classify_and_quarantine_islands(
                 eff_cell_m = max(4.0, min(25.0, site_span_m / 6.0))
 
     multi_island = len(islands) > 1
+    vec_cache: dict[int, tuple[float, float, float, float]] = {}
     rigidity = [
         _evaluate_island_rigidity(
             chunk,
@@ -1952,6 +1975,7 @@ def classify_and_quarantine_islands(
             max_internal_dxy_spread_m=max_internal_dxy_spread_m,
             strong_adj=strong_adj,
             multi_island=multi_island,
+            vec_cache=vec_cache,
         )
         for comp in islands
     ]
@@ -2113,11 +2137,12 @@ def classify_and_quarantine_islands(
         )
 
     # Check for genuine isolated GPS-spike cameras inside main_island (only if main_island has healthy GPS).
-    main_res: dict[int, tuple[float, float, float, float]] = {}
-    for k in main_keys:
-        vec = _compute_camera_gps_residual_vec(chunk, by_key[k])
-        if vec is not None:
-            main_res[k] = vec
+    main_res: dict[int, tuple[float, float, float, float]] = {k: vec_cache[k] for k in main_keys if k in vec_cache}
+    if not main_res:
+        for k in main_keys:
+            vec = _call_gps_residual_vec(chunk, by_key[k], crs=crs)
+            if vec is not None:
+                main_res[k] = vec
 
     has_tie_points = bool(getattr(getattr(chunk, "tie_points", None), "points", None))
     spike_keys: list[int] = []
@@ -2425,7 +2450,12 @@ def find_unaligned_overlapping_groups(
         if len(comp_indices) >= min_cams:
             xs = [unaligned_xy[i][1] for i in comp_indices]
             ys = [unaligned_xy[i][2] for i in comp_indices]
-            zs = [unaligned_xy[i][3][0] for i in comp_indices if unaligned_xy[i][3] is not None]
+            # Use common frame (msl_z when mixed agl/msl exist, else raw frame alt) so AGL and MSL never subtract.
+            alt_frames = {unaligned_xy[i][3][1] for i in comp_indices if unaligned_xy[i][3] is not None}
+            if len(alt_frames) > 1:
+                zs = [unaligned_xy[i][4] for i in comp_indices if unaligned_xy[i][4] is not None]
+            else:
+                zs = [unaligned_xy[i][3][0] for i in comp_indices if unaligned_xy[i][3] is not None]
             c_min_x, c_max_x = min(xs), max(xs)
             c_min_y, c_max_y = min(ys), max(ys)
             xy_span = math.hypot(c_max_x - c_min_x, c_max_y - c_min_y)

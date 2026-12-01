@@ -14,7 +14,7 @@ import re
 import struct
 import unicodedata
 
-from autometashape.core.crs_utils import classify_crs, compute_metric_epsg
+from autometashape.core.crs_utils import circular_median_lon, classify_crs, compute_metric_epsg
 
 try:
     import Metashape
@@ -399,6 +399,15 @@ CAMERA_HARDWARE_DB: dict[str, dict] = {
         "focal_fixed": 35.0,
     },
 }
+
+_BRAND_ONLY_HARDWARE_KEYS = frozenset({"hasselblad", "phase one", "wingtra"})
+_SORTED_CAMERA_HARDWARE_DB: tuple[tuple[str, dict], ...] = tuple(
+    sorted(
+        CAMERA_HARDWARE_DB.items(),
+        key=lambda kv: (kv[0] not in _BRAND_ONLY_HARDWARE_KEYS, len(kv[0])),
+        reverse=True,
+    )
+)
 
 
 def compute_utm_epsg(lon: float, lat: float) -> int:
@@ -1078,13 +1087,7 @@ def _match_camera_hardware(make: str = "", model: str = "", label: str = "") -> 
         or ("l1d-20c" in combined_name)
         or ("l2d-20c" in combined_name)
     )
-    brand_only_keys = frozenset({"hasselblad", "phase one", "wingtra"})
-
-    for k, v in sorted(
-        CAMERA_HARDWARE_DB.items(),
-        key=lambda kv: (kv[0] not in brand_only_keys, len(kv[0])),
-        reverse=True,
-    ):
+    for k, v in _SORTED_CAMERA_HARDWARE_DB:
         if k == "hasselblad" and is_dji_drone:
             continue
         if k in combined_name or (compact_model and k in compact_model):
@@ -1136,6 +1139,8 @@ def analyze_survey_physics(
     sample_size: int = 50,
     output_dir: str = None,
     exclude_folders: str | list[str] | tuple[str, ...] | None = None,
+    include_radiometry: bool = False,
+    include_overlap: bool = False,
 ) -> dict:
     """Profiles survey physics: sensor optics, flying height, GSD, overlap, dynamic range, and relief ratio."""
     groups = discover_image_subfolder_groups(images_dir, output_dir=output_dir, exclude_folders=exclude_folders)
@@ -1388,12 +1393,11 @@ def analyze_survey_physics(
     med_lon_out: float | None = None
     utm_epsg_out: int | None = None
     if has_gps and len(lats) >= 2:
-        mean_lon = math.degrees(
-            math.atan2(sum(math.sin(math.radians(x)) for x in lons), sum(math.cos(math.radians(x)) for x in lons))
-        )
-        wrapped_dlons = [((x - mean_lon + 180.0) % 360.0) - 180.0 for x in lons]
+        med_lon_raw = circular_median_lon(lons)
+        wrapped_dlons = [((x - med_lon_raw + 180.0) % 360.0) - 180.0 for x in lons]
         eff_lats = lats
         eff_dlons = wrapped_dlons
+        eff_lons = lons
         if len(lats) >= 10:
             s_lats = sorted(lats)
             s_dlons = sorted(wrapped_dlons)
@@ -1404,22 +1408,22 @@ def analyze_survey_physics(
             tol_lat = max(0.05, 8.0 * 1.4826 * mad_lat)
             tol_dlon = max(0.05, 8.0 * 1.4826 * mad_dlon)
             trim_pairs = [
-                (la, dl)
-                for la, dl in zip(lats, wrapped_dlons)
+                (la, dl, lo)
+                for la, dl, lo in zip(lats, wrapped_dlons, lons)
                 if abs(la - med_lat) <= tol_lat and abs(dl - med_dlon) <= tol_dlon
             ]
             if len(trim_pairs) >= 4:
                 eff_lats = [p[0] for p in trim_pairs]
                 eff_dlons = [p[1] for p in trim_pairs]
+                eff_lons = [p[2] for p in trim_pairs]
         s_eff_lats = sorted(eff_lats)
-        s_eff_dlons = sorted(eff_dlons)
         med_lat_out = float(s_eff_lats[len(s_eff_lats) // 2])
-        med_lon_out = ((mean_lon + float(s_eff_dlons[len(s_eff_dlons) // 2]) + 180.0) % 360.0) - 180.0
+        med_lon_out = circular_median_lon(eff_lons)
         utm_epsg_out = compute_utm_epsg(med_lon_out, med_lat_out)
         min_lat, max_lat = min(eff_lats), max(eff_lats)
-        min_lon = mean_lon + min(eff_dlons)
-        max_lon = mean_lon + max(eff_dlons)
-        lat_dist = calculate_haversine_meters(min_lat, mean_lon, max_lat, mean_lon)
+        min_lon = med_lon_raw + min(eff_dlons)
+        max_lon = med_lon_raw + max(eff_dlons)
+        lat_dist = calculate_haversine_meters(min_lat, med_lon_out, max_lat, med_lon_out)
         lon_dist = calculate_haversine_meters(min_lat, min_lon, min_lat, max_lon)
         span_m = math.sqrt(lat_dist * lat_dist + lon_dist * lon_dist)
         if len(alts) >= 2:
@@ -1440,9 +1444,9 @@ def analyze_survey_physics(
 
     relief_ratio = (alt_span_m / max(span_m, 1.0)) if span_m > 0 else 0.0
 
-    # Overlap estimation using true consecutive image pairs (not strided by `step`)
+    # Overlap estimation using true consecutive image pairs (opt-in to avoid double EXIF/Metashape loads)
     fwd_ov, lat_ov = None, None
-    if gsd_cm and total_photos >= 2:
+    if include_overlap and gsd_cm and total_photos >= 2:
         ground_w_m = (gsd_cm * avg_w) / 100.0
         ground_h_m = (gsd_cm * avg_h) / 100.0
         baselines = []
@@ -1463,13 +1467,20 @@ def analyze_survey_physics(
                     for idx in pair_indices:
                         pair_paths.append(all_imgs[idx])
                         pair_paths.append(all_imgs[idx + 1])
+                    unique_pair_paths = list(dict.fromkeys(pair_paths))
                     pair_doc = Metashape.Document()
                     pair_chunk = pair_doc.addChunk()
-                    pair_chunk.addPhotos(pair_paths)
-                    cams = pair_chunk.cameras
-                    for p_i in range(0, len(cams) - 1, 2):
-                        l1 = getattr(getattr(cams[p_i], "reference", None), "location", None)
-                        l2 = getattr(getattr(cams[p_i + 1], "reference", None), "location", None)
+                    pair_chunk.addPhotos(unique_pair_paths)
+                    cam_by_path = {
+                        os.path.normcase(os.path.abspath(c.photo.path)): c
+                        for c in pair_chunk.cameras
+                        if getattr(c, "photo", None) and c.photo.path
+                    }
+                    for idx in pair_indices:
+                        c1 = cam_by_path.get(os.path.normcase(os.path.abspath(all_imgs[idx])))
+                        c2 = cam_by_path.get(os.path.normcase(os.path.abspath(all_imgs[idx + 1])))
+                        l1 = getattr(getattr(c1, "reference", None), "location", None) if c1 is not None else None
+                        l2 = getattr(getattr(c2, "reference", None), "location", None) if c2 is not None else None
                         if l1 is not None and l2 is not None:
                             if (abs(l1.y) > 0.001 or abs(l1.x) > 0.001) and (abs(l2.y) > 0.001 or abs(l2.x) > 0.001):
                                 d = calculate_haversine_meters(l1.y, l1.x, l2.y, l2.x)
@@ -1497,12 +1508,17 @@ def analyze_survey_physics(
             fwd_ov = max(0.0, min(1.0 - (med_b / max(ground_h_m, 1.0)), 0.99)) * 100.0
             lat_ov = max(0.0, min(1.0 - (med_b * 1.6 / max(ground_w_m, 1.0)), 0.95)) * 100.0
 
-    # Radiometry & Dynamic Range
-    rad = analyze_radiometry(sampled, sample_count=15)
+    # Radiometry & Dynamic Range (opt-in to skip expensive thumbnail decoding on fast batch profiles)
+    rad = (
+        analyze_radiometry(sampled, sample_count=15)
+        if include_radiometry
+        else {"shadow_clip_ratio": 0.0, "highlight_clip_ratio": 0.0, "delighting_recommended": False}
+    )
     avg_mp = (avg_w * avg_h) / 1_000_000.0
 
     return {
         "photo_count": total_photos,
+        "photo_groups": groups,
         "sample_count": len(sampled),
         "gps_ratio": gps_ratio,
         "has_gps": has_gps,

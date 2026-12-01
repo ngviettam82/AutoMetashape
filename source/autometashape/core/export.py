@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from typing import Any
 
 try:
     import Metashape
@@ -18,61 +19,25 @@ except ImportError:
 
 from autometashape.cluster.dual_share import extract_path_leaf_name
 from autometashape.core.crs_utils import (
-    classify_crs,
+    build_export_format_maps,
+    build_format_model_georef,
     crs_vertical_unit_to_meters,
-    get_camera_crs,
-    get_marker_crs,
     is_compound_or_geoid_crs,
     is_linear_crs,
     is_local_or_engineering_crs,
+    read_model_georef_for_import,
+    select_metric_projection,
+    select_model_target_crs,
+    select_point_cloud_export_crs,
+    write_model_georef_sidecar,
 )
-from autometashape.core.telemetry import compute_utm_epsg, is_projected_crs
 from autometashape.ipc.protocol import (
     IPC_COMPLETE,
     emit_ipc_event,
     emit_ipc_stage,
 )
 
-if Metashape is not None:
-    POINT_CLOUD_FORMAT_MAP = {
-        "las": (Metashape.PointCloudFormat.PointCloudFormatLAS, ".las"),
-        "laz": (Metashape.PointCloudFormat.PointCloudFormatLAZ, ".laz"),
-        "ply": (Metashape.PointCloudFormat.PointCloudFormatPLY, ".ply"),
-        "e57": (Metashape.PointCloudFormat.PointCloudFormatE57, ".e57"),
-        "xyz": (Metashape.PointCloudFormat.PointCloudFormatXYZ, ".xyz"),
-    }
-    TILED_MODEL_FORMAT_MAP = {
-        "cesium": (Metashape.TiledModelFormat.TiledModelFormatCesium, "tileset.json"),
-        "tls": (Metashape.TiledModelFormat.TiledModelFormatTLS, ".tls"),
-        "slpk": (Metashape.TiledModelFormat.TiledModelFormatSLPK, ".slpk"),
-        "osgb": (Metashape.TiledModelFormat.TiledModelFormatOSGB, ".zip"),
-    }
-    SHAPES_FORMAT_MAP = {
-        "shp": (Metashape.ShapesFormat.ShapesFormatSHP, ".shp"),
-        "dxf": (Metashape.ShapesFormat.ShapesFormatDXF, ".dxf"),
-        "geojson": (Metashape.ShapesFormat.ShapesFormatGeoJSON, ".geojson"),
-        "kml": (Metashape.ShapesFormat.ShapesFormatKML, ".kml"),
-    }
-else:
-    POINT_CLOUD_FORMAT_MAP = {
-        "las": (None, ".las"),
-        "laz": (None, ".laz"),
-        "ply": (None, ".ply"),
-        "e57": (None, ".e57"),
-        "xyz": (None, ".xyz"),
-    }
-    TILED_MODEL_FORMAT_MAP = {
-        "cesium": (None, "tileset.json"),
-        "tls": (None, ".tls"),
-        "slpk": (None, ".slpk"),
-        "osgb": (None, ".zip"),
-    }
-    SHAPES_FORMAT_MAP = {
-        "shp": (None, ".shp"),
-        "dxf": (None, ".dxf"),
-        "geojson": (None, ".geojson"),
-        "kml": (None, ".kml"),
-    }
+POINT_CLOUD_FORMAT_MAP, TILED_MODEL_FORMAT_MAP, SHAPES_FORMAT_MAP = build_export_format_maps(Metashape)
 
 
 _EXPORT_SUBDIR_NAMES = frozenset(
@@ -183,167 +148,20 @@ def _build_metric_ortho_projection(chunk):
     """Build an OrthoProjection with projected metric UTM CRS when chunk CRS is geographic."""
     if Metashape is None or not hasattr(Metashape, "OrthoProjection"):
         return None
-    proj = Metashape.OrthoProjection()
-    target_crs = getattr(chunk, "crs", None)
-    if _is_local_or_unreferenced_crs(target_crs):
-        if target_crs is not None:
-            try:
-                proj.crs = target_crs
-            except Exception:
-                pass
-        return proj
-    if target_crs and not is_projected_crs(target_crs):
-        import math
-
-        cam_crs = get_camera_crs(chunk)
-        marker_crs = get_marker_crs(chunk)
-        try:
-            wgs84 = Metashape.CoordinateSystem("EPSG::4326")
-        except Exception:
-            wgs84 = None
-        cam_kind = classify_crs(cam_crs) if cam_crs is not None else "geographic"
-        lons: list[float] = []
-        lats: list[float] = []
-        if cam_kind != "local":
-            for c in getattr(chunk, "cameras", None) or []:
-                ref = getattr(c, "reference", None)
-                if (
-                    ref is None
-                    or not getattr(ref, "enabled", True)
-                    or getattr(ref, "location", None) is None
-                    or not getattr(c, "transform", None)
-                    or not getattr(c, "enabled", True)
-                ):
-                    continue
-                pt = ref.location
-                if cam_kind in ("projected", "geocentric"):
-                    if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
-                        continue
-                    try:
-                        pt = Metashape.CoordinateSystem.transform(ref.location, cam_crs, wgs84)
-                    except Exception:
-                        continue
-                    if pt is None:
-                        continue
-                elif wgs84 is not None and cam_crs is not None and hasattr(Metashape, "CoordinateSystem"):
-                    try:
-                        cand = Metashape.CoordinateSystem.transform(ref.location, cam_crs, wgs84)
-                        if (
-                            cand is not None
-                            and isinstance(getattr(cand, "x", None), (int, float))
-                            and isinstance(getattr(cand, "y", None), (int, float))
-                        ):
-                            pt = cand
-                    except Exception:
-                        pt = ref.location
-                try:
-                    lon, lat = float(pt.x), float(pt.y)
-                except Exception:
-                    continue
-                if (
-                    math.isfinite(lon)
-                    and math.isfinite(lat)
-                    and (abs(lon) > 1e-4 or abs(lat) > 1e-4)
-                    and abs(lon) <= 180.0
-                    and abs(lat) <= 90.0
-                ):
-                    lons.append(lon)
-                    lats.append(lat)
-        if not lons:
-            marker_kind = classify_crs(marker_crs) if marker_crs is not None else "geographic"
-            if marker_kind != "local":
-                for marker in getattr(chunk, "markers", None) or []:
-                    mref = getattr(marker, "reference", None)
-                    mloc = getattr(mref, "location", None) if mref is not None else None
-                    if mloc is None or not getattr(mref, "enabled", True):
-                        continue
-                    pt = mloc
-                    if marker_kind in ("projected", "geocentric"):
-                        if wgs84 is None or not hasattr(Metashape, "CoordinateSystem"):
-                            continue
-                        try:
-                            pt = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
-                        except Exception:
-                            continue
-                        if pt is None:
-                            continue
-                    elif wgs84 is not None and marker_crs is not None and hasattr(Metashape, "CoordinateSystem"):
-                        try:
-                            cand = Metashape.CoordinateSystem.transform(mloc, marker_crs, wgs84)
-                            if (
-                                cand is not None
-                                and isinstance(getattr(cand, "x", None), (int, float))
-                                and isinstance(getattr(cand, "y", None), (int, float))
-                            ):
-                                pt = cand
-                        except Exception:
-                            pt = mloc
-                    try:
-                        lon, lat = float(pt.x), float(pt.y)
-                        if (
-                            math.isfinite(lon)
-                            and math.isfinite(lat)
-                            and abs(lon) <= 180.0
-                            and abs(lat) <= 90.0
-                            and (abs(lon) > 1e-4 or abs(lat) > 1e-4)
-                        ):
-                            lons.append(lon)
-                            lats.append(lat)
-                    except Exception:
-                        pass
-        if not lons:
-            # Estimated camera center fallback when neither GPS priors nor markers exist
-            mat = getattr(getattr(chunk, "transform", None), "matrix", None)
-            if mat is not None and wgs84 is not None:
-                try:
-                    for c in getattr(chunk, "cameras", None) or []:
-                        if getattr(c, "transform", None) and getattr(c, "enabled", True) and getattr(c, "center", None):
-                            pt = wgs84.project(mat.mulp(c.center))
-                            lon, lat = float(pt.x), float(pt.y)
-                            if math.isfinite(lon) and math.isfinite(lat) and abs(lon) <= 180.0 and abs(lat) <= 90.0:
-                                lons.append(lon)
-                                lats.append(lat)
-                except Exception:
-                    pass
-        if lons:
-            lats.sort()
-            ref_lon = math.degrees(
-                math.atan2(sum(math.sin(math.radians(x)) for x in lons), sum(math.cos(math.radians(x)) for x in lons))
-            )
-            wrapped = sorted(((x - ref_lon + 180.0) % 360.0) - 180.0 for x in lons)
-            med_lon = ((ref_lon + wrapped[len(wrapped) // 2] + 180.0) % 360.0) - 180.0
-            med_lat = lats[len(lats) // 2]
-            utm_epsg = compute_utm_epsg(med_lon, med_lat)
-            try:
-                target_crs = Metashape.CoordinateSystem(f"EPSG::{utm_epsg}")
-            except Exception:
-                target_crs = chunk.crs
-    if target_crs:
-        try:
-            proj.crs = target_crs
-        except Exception:
-            pass
+    proj, _crs, _is_metric = select_metric_projection(chunk, asset_label="Ortho", metashape_mod=Metashape)
     return proj
 
 
-def _select_model_export_georef(chunk) -> dict:
-    """Return ``exportModel`` ``crs``/``shift`` kwargs so meshes are exported in projected world coordinates.
+def _select_model_target_crs(chunk):
+    """Resolve projected linear CRS suitable for 3D mesh export."""
+    return select_model_target_crs(chunk, metashape_mod=Metashape)
 
-    Projected and compound/geoid chunk CRSs are kept as-is; geographic chunks use the metric UTM CRS shared with
-    the orthomosaic. Local/unreferenced chunks return ``{}`` and keep Metashape's local coordinates.
-    """
+
+def _select_model_export_georef(chunk, fmt_key: str = "glb") -> dict:
+    """Return format-aware ``exportModel`` ``crs``/``shift`` kwargs for projected world coordinates."""
     try:
-        from autometashape.core.crs_utils import build_model_export_georef
-
-        cur_crs = getattr(chunk, "crs", None)
-        if cur_crs is None or _is_local_or_unreferenced_crs(cur_crs):
-            return {}
-        if is_projected_crs(cur_crs) or is_compound_or_geoid_crs(cur_crs):
-            target_crs = cur_crs
-        else:
-            proj = _build_metric_ortho_projection(chunk)
-            target_crs = getattr(proj, "crs", None) if proj is not None else None
-        return build_model_export_georef(chunk, target_crs, metashape_mod=Metashape)
+        target_crs = _select_model_target_crs(chunk)
+        return build_format_model_georef(chunk, target_crs, fmt_key=fmt_key, metashape_mod=Metashape)
     except Exception as exc_georef:
         print(
             f"  [Model Georef] Note: georeferenced model export unavailable ({exc_georef}); using local coordinates.",
@@ -354,19 +172,7 @@ def _select_model_export_georef(chunk) -> dict:
 
 def _select_point_cloud_export_crs(chunk):
     """Select a projected metric CRS when exporting point clouds from a geographic CRS."""
-    cur_crs = getattr(chunk, "crs", None)
-    if (
-        cur_crs is None
-        or is_projected_crs(cur_crs)
-        or _is_local_or_unreferenced_crs(cur_crs)
-        or is_compound_or_geoid_crs(cur_crs)
-    ):
-        return None
-    proj = _build_metric_ortho_projection(chunk)
-    target_crs = getattr(proj, "crs", None) if proj is not None else None
-    if target_crs is not None and target_crs is not cur_crs and is_projected_crs(target_crs):
-        return target_crs
-    return None
+    return select_point_cloud_export_crs(chunk, asset_label="Point Cloud", metashape_mod=Metashape)
 
 
 def export_project_assets(
@@ -581,13 +387,23 @@ def _export_opened_document(
         ]
     )
 
+    project_dirty = False
+
+    def _import_model_safe(m_path: str, m_fmt: Any) -> None:
+        imp_georef = read_model_georef_for_import(m_path, metashape_mod=Metashape)
+        if imp_georef:
+            try:
+                chunk.importModel(path=m_path, format=m_fmt, **imp_georef)
+                return
+            except TypeError:
+                pass
+        chunk.importModel(path=m_path, format=m_fmt)
+
     if import_model_path and os.path.isfile(import_model_path):
         print(f"[Import] Importing 3D mesh model from: {import_model_path}", flush=True)
         imp_fmt = _infer_model_format_from_path(import_model_path)
-        chunk.importModel(path=import_model_path, format=imp_fmt)
-        if save_project_changes:
-            doc.save()
-            chunk = doc.chunk
+        _import_model_safe(import_model_path, imp_fmt)
+        project_dirty = True
         print(f"[Import] Re-linked model loaded into session: {project_path}", flush=True)
     elif not chunk.model and needs_mesh:
         candidates = [
@@ -600,10 +416,8 @@ def _export_opened_document(
         for cand in candidates:
             if os.path.isfile(cand):
                 print(f"[Auto-Recover] Project chunk has no model, but found existing: {cand}", flush=True)
-                chunk.importModel(path=cand, format=Metashape.ModelFormat.ModelFormatOBJ)
-                if save_project_changes:
-                    doc.save()
-                    chunk = doc.chunk
+                _import_model_safe(cand, Metashape.ModelFormat.ModelFormatOBJ)
+                project_dirty = True
                 print(f"[Auto-Recover] Re-linked '{cand}' into session successfully!", flush=True)
                 recovered = True
                 break
@@ -623,9 +437,7 @@ def _export_opened_document(
                 chunk.smoothModel(strength=smooth_strength, fix_borders=True, preserve_edges=True, replace_asset=False)
             except TypeError:
                 chunk.smoothModel(strength=smooth_strength, fix_borders=True, preserve_edges=True)
-            if save_project_changes:
-                doc.save()
-                chunk = doc.chunk
+            project_dirty = True
 
         if decimate_mesh and decimate_mesh > 0:
             print(f"[Mesh] Decimating surface mesh to {decimate_mesh:,} faces...", flush=True)
@@ -633,9 +445,7 @@ def _export_opened_document(
                 chunk.decimateModel(face_count=decimate_mesh, replace_asset=False)
             except TypeError:
                 chunk.decimateModel(face_count=decimate_mesh)
-            if save_project_changes:
-                doc.save()
-                chunk = doc.chunk
+            project_dirty = True
 
         current_pages = 0
         try:
@@ -665,9 +475,7 @@ def _export_opened_document(
             print("\n[Color Calibration] Executing radiometric calibration & white balance...", flush=True)
             try:
                 chunk.calibrateColors(source_data=Metashape.DataSource.ModelData, white_balance=True)
-                if save_project_changes:
-                    doc.save()
-                    chunk = doc.chunk
+                project_dirty = True
             except Exception as e_col:
                 print(f"  [WARNING] Color calibration issue: {e_col}. Continuing...", flush=True)
 
@@ -689,108 +497,146 @@ def _export_opened_document(
                 ghosting_filter=ghosting_filter,
             )
             print(f"  Texture baking completed in {(time.time() - t_tex) / 60:.2f} min.", flush=True)
-            if save_project_changes:
-                doc.save()
-                chunk = doc.chunk
-                print(f"  Updated project saved: {project_path}", flush=True)
+            project_dirty = True
 
         if remove_lighting:
             print("\n[Delighting] Removing harsh ambient shadows and illumination...", flush=True)
             try:
                 chunk.removeLighting(color_mode=delighting_color_mode)
-                if save_project_changes:
-                    doc.save()
-                    chunk = doc.chunk
+                project_dirty = True
                 print("  Texture delighting completed.", flush=True)
             except Exception as e_lt:
                 print(f"  [WARNING] Texture delighting issue: {e_lt}. Continuing...", flush=True)
 
-    model_georef = (
-        _select_model_export_georef(chunk)
-        if (chunk.model and (export_glb or export_obj or export_fbx or export_ply or export_dxf))
+    target_model_crs = _select_model_target_crs(chunk) if chunk.model else None
+    unshifted_georef = (
+        build_format_model_georef(chunk, target_model_crs, fmt_key="obj", metashape_mod=Metashape)
+        if (chunk.model and any([export_obj, export_ply, export_dxf]))
         else {}
     )
-    if model_georef.get("crs") is not None:
+    shifted_georef = (
+        build_format_model_georef(chunk, target_model_crs, fmt_key="glb", metashape_mod=Metashape)
+        if (chunk.model and any([export_glb, export_fbx]))
+        else {}
+    )
+    if unshifted_georef.get("crs") is not None or shifted_georef.get("crs") is not None:
+        ref_crs = unshifted_georef.get("crs") or shifted_georef.get("crs")
         print(
-            f"  [Model Georef] Exporting meshes in {getattr(model_georef['crs'], 'name', 'projected CRS')} "
-            f"(shift={model_georef.get('shift')}).",
+            f"  [Model Georef] Exporting meshes in {getattr(ref_crs, 'name', 'projected CRS')} "
+            f"(OBJ/DXF/PLY unshifted UTM, GLB/FBX shift={shifted_georef.get('shift')}).",
             flush=True,
         )
-        try:
-            from autometashape.core.crs_utils import write_model_georef_sidecar
 
-            write_model_georef_sidecar(output_dir, project_name, model_georef)
-        except Exception as exc_sidecar:
-            print(f"  [Model Georef] [WARNING] Could not write georef sidecar: {exc_sidecar}", flush=True)
+    export_errors: list[str] = []
+    exported_model_formats: list[str] = []
+
+    def _export_model_with_kwargs(out_path: str, georef_kw: dict[str, Any], with_xml: bool, **exp_kw: Any) -> None:
+        full_kw = {**exp_kw, **georef_kw}
+        if with_xml:
+            full_kw["save_metadata_xml"] = True
+        try:
+            chunk.exportModel(out_path, **full_kw)
+        except TypeError:
+            full_kw.pop("save_metadata_xml", None)
+            chunk.exportModel(out_path, **full_kw)
 
     glb_out = os.path.join(output_dir, f"{project_name}.glb")
     obj_out = os.path.join(output_dir, f"{project_name}.obj")
 
     # 1. Export Binary GLTF/GLB
-    if export_glb and chunk.model:
-        emit_ipc_stage("models", "Exporting Binary glTF (.glb) Model")
-        print("\n[1/2] Exporting Binary glTF (.glb) with embedded PBR textures...", flush=True)
-        t_glb = time.time()
-        chunk.exportModel(
-            glb_out,
-            format=Metashape.ModelFormat.ModelFormatGLTF,
-            save_texture=has_baked_texture,
-            embed_texture=has_baked_texture,
-            save_normals=True,
-            save_colors=True,
-            **model_georef,
-        )
-        glb_size = os.path.getsize(glb_out) / (1024 * 1024)
-        print(f"  Saved: {glb_out} ({glb_size:.2f} MB) in {(time.time() - t_glb):.1f}s.", flush=True)
+    if export_glb:
+        if not chunk.model:
+            export_errors.append("GLB:missing mesh model")
+        else:
+            emit_ipc_stage("models", "Exporting Binary glTF (.glb) Model")
+            print("\n[1/2] Exporting Binary glTF (.glb) with embedded PBR textures...", flush=True)
+            t_glb = time.time()
+            try:
+                _export_model_with_kwargs(
+                    glb_out,
+                    shifted_georef,
+                    with_xml=False,
+                    format=Metashape.ModelFormat.ModelFormatGLTF,
+                    save_texture=has_baked_texture,
+                    embed_texture=has_baked_texture,
+                    save_normals=True,
+                    save_colors=True,
+                )
+                glb_size = os.path.getsize(glb_out) / (1024 * 1024)
+                print(f"  Saved: {glb_out} ({glb_size:.2f} MB) in {(time.time() - t_glb):.1f}s.", flush=True)
+                exported_model_formats.append("glb")
+            except Exception as e_glb:
+                export_errors.append(f"GLB:{e_glb}")
+                print(f"  [WARNING] GLB export issue: {e_glb}", flush=True)
 
     # 2. Export Wavefront OBJ + textures
-    if export_obj and chunk.model:
-        fmt_lower = (texture_format or "png").lower()
-        if fmt_lower in ("tiff", "tif"):
-            tex_fmt = Metashape.ImageFormat.ImageFormatTIFF
-        elif fmt_lower in ("jpg", "jpeg"):
-            tex_fmt = Metashape.ImageFormat.ImageFormatJPEG
+    if export_obj:
+        if not chunk.model:
+            export_errors.append("OBJ:missing mesh model")
         else:
-            tex_fmt = Metashape.ImageFormat.ImageFormatPNG
-        emit_ipc_stage("models", f"Exporting Wavefront OBJ (.obj) with {fmt_lower.upper()} texture atlas")
-        print(f"\n[2/2] Exporting Wavefront OBJ (.obj + .mtl) with {fmt_lower.upper()} texture atlas...", flush=True)
-        t_obj = time.time()
-        chunk.exportModel(
-            obj_out,
-            format=Metashape.ModelFormat.ModelFormatOBJ,
-            texture_format=tex_fmt,
-            save_texture=has_baked_texture,
-            save_normals=True,
-            save_colors=True,
-            **model_georef,
-        )
-        obj_size = os.path.getsize(obj_out) / (1024 * 1024)
-        print(f"  Saved: {obj_out} ({obj_size:.2f} MB) in {(time.time() - t_obj):.1f}s.", flush=True)
+            fmt_lower = (texture_format or "png").lower()
+            if fmt_lower in ("tiff", "tif"):
+                tex_fmt = Metashape.ImageFormat.ImageFormatTIFF
+            elif fmt_lower in ("jpg", "jpeg"):
+                tex_fmt = Metashape.ImageFormat.ImageFormatJPEG
+            else:
+                tex_fmt = Metashape.ImageFormat.ImageFormatPNG
+            emit_ipc_stage("models", f"Exporting Wavefront OBJ (.obj) with {fmt_lower.upper()} texture atlas")
+            print(
+                f"\n[2/2] Exporting Wavefront OBJ (.obj + .mtl) with {fmt_lower.upper()} texture atlas...",
+                flush=True,
+            )
+            t_obj = time.time()
+            try:
+                _export_model_with_kwargs(
+                    obj_out,
+                    unshifted_georef,
+                    with_xml=bool(unshifted_georef.get("crs") is not None),
+                    format=Metashape.ModelFormat.ModelFormatOBJ,
+                    texture_format=tex_fmt,
+                    save_texture=has_baked_texture,
+                    save_normals=True,
+                    save_colors=not has_baked_texture,
+                )
+                obj_size = os.path.getsize(obj_out) / (1024 * 1024)
+                print(f"  Saved: {obj_out} ({obj_size:.2f} MB) in {(time.time() - t_obj):.1f}s.", flush=True)
+                exported_model_formats.append("obj")
+            except Exception as e_obj:
+                export_errors.append(f"OBJ:{e_obj}")
+                print(f"  [WARNING] OBJ export issue: {e_obj}", flush=True)
 
     # 3. Optional Dense Point Cloud Export
     emit_ipc_stage("deliverables", "Exporting Production Deliverables (Cloud, DEM, Ortho, Report)")
-    if export_point_cloud and chunk.point_cloud and chunk.point_cloud.point_count > 0:
-        pc_format_ext = point_cloud_format.lower() if point_cloud_format else "laz"
-        pc_fmt, pc_ext = POINT_CLOUD_FORMAT_MAP.get(
-            pc_format_ext,
-            (Metashape.PointCloudFormat.PointCloudFormatLAZ, ".laz") if Metashape is not None else (None, ".laz"),
-        )
-        pc_out = os.path.join(output_dir, f"{project_name}_point_cloud{pc_ext}")
-        print(f"\n[Point Cloud] Exporting Dense Point Cloud to: {pc_out}...", flush=True)
-        pc_crs = _select_point_cloud_export_crs(chunk)
-        pc_kwargs = {
-            "path": pc_out,
-            "format": pc_fmt,
-            "source_data": Metashape.DataSource.PointCloudData,
-            "save_point_color": True,
-            "save_point_normal": True,
-            "save_point_confidence": True,
-            "save_point_classification": True,
-        }
-        if pc_crs is not None:
-            pc_kwargs["crs"] = pc_crs
-        chunk.exportPointCloud(**pc_kwargs)
-        print(f"  Saved Point Cloud: {pc_out} ({os.path.getsize(pc_out) / (1024 * 1024):.2f} MB)", flush=True)
+    if export_point_cloud:
+        if chunk.point_cloud and getattr(chunk.point_cloud, "point_count", 0) > 0:
+            pc_format_ext = point_cloud_format.lower() if point_cloud_format else "laz"
+            pc_fmt, pc_ext = POINT_CLOUD_FORMAT_MAP.get(
+                pc_format_ext,
+                (Metashape.PointCloudFormat.PointCloudFormatLAZ, ".laz") if Metashape is not None else (None, ".laz"),
+            )
+            pc_out = os.path.join(output_dir, f"{project_name}_point_cloud{pc_ext}")
+            print(f"\n[Point Cloud] Exporting Dense Point Cloud to: {pc_out}...", flush=True)
+            try:
+                pc_crs = _select_point_cloud_export_crs(chunk)
+                pc_kwargs = {
+                    "path": pc_out,
+                    "format": pc_fmt,
+                    "source_data": Metashape.DataSource.PointCloudData,
+                    "save_point_color": True,
+                    "save_point_normal": True,
+                    "save_point_confidence": True,
+                    "save_point_classification": True,
+                }
+                if pc_crs is not None:
+                    pc_kwargs["crs"] = pc_crs
+                chunk.exportPointCloud(**pc_kwargs)
+                print(f"  Saved Point Cloud: {pc_out} ({os.path.getsize(pc_out) / (1024 * 1024):.2f} MB)", flush=True)
+            except Exception as e_pc:
+                export_errors.append(f"PointCloud:{e_pc}")
+                print(f"  [WARNING] Point cloud export issue: {e_pc}", flush=True)
+        else:
+            export_errors.append("PointCloud:missing dense point cloud")
+            print("\n[Point Cloud] Note: Project contains no dense point cloud; cannot export.", flush=True)
 
     # 4. Optional DEM Export
     if export_dem:
@@ -815,32 +661,33 @@ def _export_opened_document(
                     if proj_dem is not None:
                         dem_kwargs["projection"] = proj_dem
                 chunk.buildDem(**dem_kwargs)
-                if save_project_changes:
-                    doc.save()
-                    chunk = doc.chunk
-                    print("  [DEM] Elevation model built and saved successfully.", flush=True)
-                else:
-                    print("  [DEM] Elevation model built in memory for export.", flush=True)
+                project_dirty = True
                 has_dem = getattr(chunk, "elevation", None) is not None
             except Exception as e_dem_build:
+                export_errors.append(f"DEM_build:{e_dem_build}")
                 print(f"  [WARNING] Could not build DEM on-demand: {e_dem_build}.", flush=True)
 
         if has_dem:
             dem_out = os.path.join(output_dir, f"{project_name}_dem.tif")
             print(f"\n[DEM] Exporting GeoTIFF Elevation Model to: {dem_out}...", flush=True)
-            comp = Metashape.ImageCompression()
-            comp.tiff_compression = Metashape.ImageCompression.TiffCompression.TiffCompressionLZW
-            comp.tiff_big = True
-            chunk.exportRaster(
-                path=dem_out,
-                source_data=Metashape.DataSource.ElevationData,
-                image_format=Metashape.ImageFormat.ImageFormatTIFF,
-                image_compression=comp,
-                save_world=True,
-            )
-            print(f"  Saved DEM: {dem_out} ({os.path.getsize(dem_out) / (1024 * 1024):.2f} MB)", flush=True)
-        else:
-            print("\n[DEM] Note: Project contains no elevation model; skipping DEM export.", flush=True)
+            try:
+                comp = Metashape.ImageCompression()
+                comp.tiff_compression = Metashape.ImageCompression.TiffCompression.TiffCompressionLZW
+                comp.tiff_big = True
+                chunk.exportRaster(
+                    path=dem_out,
+                    source_data=Metashape.DataSource.ElevationData,
+                    image_format=Metashape.ImageFormat.ImageFormatTIFF,
+                    image_compression=comp,
+                    save_world=True,
+                )
+                print(f"  Saved DEM: {dem_out} ({os.path.getsize(dem_out) / (1024 * 1024):.2f} MB)", flush=True)
+            except Exception as e_dem_exp:
+                export_errors.append(f"DEM:{e_dem_exp}")
+                print(f"  [WARNING] DEM export issue: {e_dem_exp}", flush=True)
+        elif not any(e.startswith("DEM_build:") for e in export_errors):
+            export_errors.append("DEM:missing elevation asset")
+            print("\n[DEM] Note: Project contains no elevation model; cannot export DEM.", flush=True)
 
     # 5. Optional Orthomosaic Export
     if export_orthomosaic:
@@ -870,14 +717,10 @@ def _export_opened_document(
                 if proj_om is not None:
                     ortho_kwargs["projection"] = proj_om
                 chunk.buildOrthomosaic(**ortho_kwargs)
-                if save_project_changes:
-                    doc.save()
-                    chunk = doc.chunk
-                    print("  [Orthomosaic] Orthomosaic built and saved successfully.", flush=True)
-                else:
-                    print("  [Orthomosaic] Orthomosaic built in memory for export.", flush=True)
+                project_dirty = True
                 has_ortho = getattr(chunk, "orthomosaic", None) is not None
             except Exception as e_ortho_build:
+                export_errors.append(f"Ortho_build:{e_ortho_build}")
                 print(f"  [WARNING] Could not build Orthomosaic on-demand: {e_ortho_build}.", flush=True)
 
         if has_ortho:
@@ -891,84 +734,131 @@ def _export_opened_document(
             om_is_metric = om_crs is not None and is_linear_crs(om_crs)
             res_label = f"{eff_ortho_res * 100:.1f} cm/px" if (eff_ortho_res > 0 and om_is_metric) else "native GSD"
             print(f"\n[Orthomosaic] Exporting GeoTIFF Orthomosaic ({res_label}) to: {ortho_out}...", flush=True)
-            comp = Metashape.ImageCompression()
-            comp.tiff_compression = Metashape.ImageCompression.TiffCompression.TiffCompressionLZW
-            comp.tiff_big = True
-            export_ortho_kwargs = {
-                "path": ortho_out,
-                "source_data": Metashape.DataSource.OrthomosaicData,
-                "image_format": Metashape.ImageFormat.ImageFormatTIFF,
-                "image_compression": comp,
-                "save_world": True,
-                "save_alpha": True,
-            }
-            if eff_ortho_res > 0 and om_is_metric:
-                export_ortho_kwargs["resolution"] = eff_ortho_res
-            chunk.exportRaster(**export_ortho_kwargs)
-            print(f"  Saved Orthomosaic: {ortho_out} ({os.path.getsize(ortho_out) / (1024 * 1024):.2f} MB)", flush=True)
-        else:
-            print("\n[Orthomosaic] Note: Project contains no orthomosaic; skipping export.", flush=True)
+            try:
+                comp = Metashape.ImageCompression()
+                comp.tiff_compression = Metashape.ImageCompression.TiffCompression.TiffCompressionLZW
+                comp.tiff_big = True
+                export_ortho_kwargs = {
+                    "path": ortho_out,
+                    "source_data": Metashape.DataSource.OrthomosaicData,
+                    "image_format": Metashape.ImageFormat.ImageFormatTIFF,
+                    "image_compression": comp,
+                    "save_world": True,
+                    "save_alpha": True,
+                }
+                if eff_ortho_res > 0 and om_is_metric:
+                    export_ortho_kwargs["resolution"] = eff_ortho_res
+                chunk.exportRaster(**export_ortho_kwargs)
+                print(
+                    f"  Saved Orthomosaic: {ortho_out} ({os.path.getsize(ortho_out) / (1024 * 1024):.2f} MB)",
+                    flush=True,
+                )
+            except Exception as e_ortho_exp:
+                export_errors.append(f"Ortho:{e_ortho_exp}")
+                print(f"  [WARNING] Orthomosaic export issue: {e_ortho_exp}", flush=True)
+        elif not any(e.startswith("Ortho_build:") for e in export_errors):
+            export_errors.append("Ortho:missing orthomosaic asset")
+            print("\n[Orthomosaic] Note: Project contains no orthomosaic; cannot export.", flush=True)
 
     # Export FBX
-    if export_fbx and chunk.model:
-        fbx_out = os.path.join(output_dir, f"{project_name}.fbx")
-        print(f"\n[FBX] Exporting Autodesk FBX to: {fbx_out}...", flush=True)
-        try:
-            chunk.exportModel(
-                fbx_out,
-                format=Metashape.ModelFormat.ModelFormatFBX,
-                save_texture=has_baked_texture,
-                save_normals=True,
-                save_colors=True,
-                **model_georef,
-            )
-            print(f"  Saved FBX: {fbx_out} ({os.path.getsize(fbx_out) / (1024 * 1024):.2f} MB)", flush=True)
-        except Exception as e_fbx:
-            print(f"  [WARNING] FBX export issue: {e_fbx}", flush=True)
+    if export_fbx:
+        if not chunk.model:
+            export_errors.append("FBX:missing mesh model")
+        else:
+            fbx_out = os.path.join(output_dir, f"{project_name}.fbx")
+            print(f"\n[FBX] Exporting Autodesk FBX to: {fbx_out}...", flush=True)
+            try:
+                _export_model_with_kwargs(
+                    fbx_out,
+                    shifted_georef,
+                    with_xml=False,
+                    format=Metashape.ModelFormat.ModelFormatFBX,
+                    save_texture=has_baked_texture,
+                    save_normals=True,
+                    save_colors=True,
+                )
+                print(f"  Saved FBX: {fbx_out} ({os.path.getsize(fbx_out) / (1024 * 1024):.2f} MB)", flush=True)
+                exported_model_formats.append("fbx")
+            except Exception as e_fbx:
+                export_errors.append(f"FBX:{e_fbx}")
+                print(f"  [WARNING] FBX export issue: {e_fbx}", flush=True)
 
     # Export PLY
-    if export_ply and chunk.model:
-        ply_out = os.path.join(output_dir, f"{project_name}_mesh.ply")
-        print(f"\n[PLY] Exporting Stanford PLY to: {ply_out}...", flush=True)
-        try:
-            chunk.exportModel(
-                ply_out,
-                format=Metashape.ModelFormat.ModelFormatPLY,
-                save_normals=True,
-                save_colors=True,
-                **model_georef,
-            )
-            print(f"  Saved PLY: {ply_out} ({os.path.getsize(ply_out) / (1024 * 1024):.2f} MB)", flush=True)
-        except Exception as e_ply:
-            print(f"  [WARNING] PLY export issue: {e_ply}", flush=True)
+    if export_ply:
+        if not chunk.model:
+            export_errors.append("PLY:missing mesh model")
+        else:
+            ply_out = os.path.join(output_dir, f"{project_name}_mesh.ply")
+            print(f"\n[PLY] Exporting Stanford PLY to: {ply_out}...", flush=True)
+            try:
+                _export_model_with_kwargs(
+                    ply_out,
+                    unshifted_georef,
+                    with_xml=bool(unshifted_georef.get("crs") is not None),
+                    format=Metashape.ModelFormat.ModelFormatPLY,
+                    save_normals=True,
+                    save_colors=True,
+                )
+                print(f"  Saved PLY: {ply_out} ({os.path.getsize(ply_out) / (1024 * 1024):.2f} MB)", flush=True)
+                exported_model_formats.append("ply")
+            except Exception as e_ply:
+                export_errors.append(f"PLY:{e_ply}")
+                print(f"  [WARNING] PLY export issue: {e_ply}", flush=True)
 
     # Export DXF
-    if export_dxf and chunk.model:
-        dxf_out = os.path.join(output_dir, f"{project_name}.dxf")
-        print(f"\n[DXF] Exporting AutoCAD DXF to: {dxf_out}...", flush=True)
+    if export_dxf:
+        if not chunk.model:
+            export_errors.append("DXF:missing mesh model")
+        else:
+            dxf_out = os.path.join(output_dir, f"{project_name}.dxf")
+            print(f"\n[DXF] Exporting AutoCAD DXF to: {dxf_out}...", flush=True)
+            try:
+                _export_model_with_kwargs(
+                    dxf_out,
+                    unshifted_georef,
+                    with_xml=bool(unshifted_georef.get("crs") is not None),
+                    format=Metashape.ModelFormat.ModelFormatDXF,
+                    save_normals=True,
+                )
+                print(f"  Saved DXF: {dxf_out} ({os.path.getsize(dxf_out) / (1024 * 1024):.2f} MB)", flush=True)
+                exported_model_formats.append("dxf")
+            except Exception as e_dxf:
+                export_errors.append(f"DXF:{e_dxf}")
+                print(f"  [WARNING] DXF export issue: {e_dxf}", flush=True)
+
+    if exported_model_formats and (unshifted_georef.get("crs") is not None or shifted_georef.get("crs") is not None):
         try:
-            chunk.exportModel(dxf_out, format=Metashape.ModelFormat.ModelFormatDXF, save_normals=True, **model_georef)
-            print(f"  Saved DXF: {dxf_out} ({os.path.getsize(dxf_out) / (1024 * 1024):.2f} MB)", flush=True)
-        except Exception as e_dxf:
-            print(f"  [WARNING] DXF export issue: {e_dxf}", flush=True)
+            write_model_georef_sidecar(
+                output_dir,
+                project_name,
+                unshifted_georef or shifted_georef,
+                exported_formats=exported_model_formats,
+                shifted_georef=shifted_georef,
+            )
+        except Exception as exc_sidecar:
+            print(f"  [Model Georef] [WARNING] Could not write georef sidecar: {exc_sidecar}", flush=True)
 
     # Export Sparse Tie Points
-    if export_tie_points and chunk.tie_points:
-        tp_out = os.path.join(output_dir, f"{project_name}_tie_points.ply")
-        print(f"\n[Tie Points] Exporting Sparse Tie Points to: {tp_out}...", flush=True)
-        try:
-            tp_crs = _select_point_cloud_export_crs(chunk)
-            tp_kwargs = {
-                "path": tp_out,
-                "format": Metashape.PointCloudFormat.PointCloudFormatPLY,
-                "source_data": Metashape.DataSource.TiePointsData,
-            }
-            if tp_crs is not None:
-                tp_kwargs["crs"] = tp_crs
-            chunk.exportPointCloud(**tp_kwargs)
-            print(f"  Saved Tie Points: {tp_out} ({os.path.getsize(tp_out) / (1024 * 1024):.2f} MB)", flush=True)
-        except Exception as e_tp:
-            print(f"  [WARNING] Tie points export issue: {e_tp}", flush=True)
+    if export_tie_points:
+        if not chunk.tie_points:
+            export_errors.append("TiePoints:missing tie_points asset")
+        else:
+            tp_out = os.path.join(output_dir, f"{project_name}_tie_points.ply")
+            print(f"\n[Tie Points] Exporting Sparse Tie Points to: {tp_out}...", flush=True)
+            try:
+                tp_crs = _select_point_cloud_export_crs(chunk)
+                tp_kwargs = {
+                    "path": tp_out,
+                    "format": Metashape.PointCloudFormat.PointCloudFormatPLY,
+                    "source_data": Metashape.DataSource.TiePointsData,
+                }
+                if tp_crs is not None:
+                    tp_kwargs["crs"] = tp_crs
+                chunk.exportPointCloud(**tp_kwargs)
+                print(f"  Saved Tie Points: {tp_out} ({os.path.getsize(tp_out) / (1024 * 1024):.2f} MB)", flush=True)
+            except Exception as e_tp:
+                export_errors.append(f"TiePoints:{e_tp}")
+                print(f"  [WARNING] Tie points export issue: {e_tp}", flush=True)
 
     # Export Hierarchical 3D Tiled Model
     if export_tiled_model:
@@ -982,9 +872,7 @@ def _export_opened_document(
                     else Metashape.DataSource.ModelData
                 )
                 chunk.buildTiledModel(tile_size=tile_size, source_data=tile_src)
-                if save_project_changes:
-                    doc.save()
-                    chunk = doc.chunk
+                project_dirty = True
 
             tiled_fmt_key = (tiled_model_format or "cesium").lower()
             tiled_fmt_tuple = TILED_MODEL_FORMAT_MAP.get(
@@ -1001,9 +889,20 @@ def _export_opened_document(
             else:
                 tiled_out = os.path.join(output_dir, f"{project_name}_tiled_model{tiled_ext}")
             print(f"\n[Tiled Model] Exporting 3D Tiled Model to: {tiled_out}...", flush=True)
-            chunk.exportTiledModel(path=tiled_out, format=tiled_fmt)
+            tile_export_kwargs: dict[str, Any] = {"path": tiled_out, "format": tiled_fmt}
+            if tiled_fmt_key == "cesium" and not is_local_or_engineering_crs(getattr(chunk, "crs", None)):
+                try:
+                    tile_export_kwargs["crs"] = Metashape.CoordinateSystem("EPSG::4326")
+                except Exception:
+                    pass
+            try:
+                chunk.exportTiledModel(**tile_export_kwargs)
+            except TypeError:
+                tile_export_kwargs.pop("crs", None)
+                chunk.exportTiledModel(**tile_export_kwargs)
             print(f"  Saved 3D Tiled Model: {tiled_out}", flush=True)
         except Exception as e_tile:
+            export_errors.append(f"TiledModel:{e_tile}")
             print(f"  [WARNING] 3D Tiled Model export issue: {e_tile}. Continuing...", flush=True)
 
     # Export Topographic Contours
@@ -1028,11 +927,10 @@ def _export_opened_document(
                     if proj_dem is not None:
                         dem_kwargs["projection"] = proj_dem
                 chunk.buildDem(**dem_kwargs)
-                if save_project_changes:
-                    doc.save()
-                    chunk = doc.chunk
+                project_dirty = True
                 has_dem = getattr(chunk, "elevation", None) is not None
             except Exception as e_dem_cnt:
+                export_errors.append(f"Contours_DEM:{e_dem_cnt}")
                 print(f"  [WARNING] Could not build DEM for contours: {e_dem_cnt}", flush=True)
 
         if has_dem:
@@ -1060,21 +958,35 @@ def _export_opened_document(
                 )
                 print(f"  Saved Topographic Contours: {cnt_out}", flush=True)
             except Exception as e_cnt:
+                export_errors.append(f"Contours:{e_cnt}")
                 print(f"  [WARNING] Contour export issue: {e_cnt}. Continuing...", flush=True)
-        else:
-            print("\n[Contours] Project contains no built elevation model; skipping contour export.", flush=True)
+        elif not any(e.startswith("Contours_DEM:") for e in export_errors):
+            export_errors.append("Contours:missing elevation asset")
+            print("\n[Contours] Project contains no built elevation model; cannot export contours.", flush=True)
 
     # 6. Optional Executive PDF Report Export
     if export_report:
         report_out = os.path.join(output_dir, f"{project_name}_report.pdf")
         print(f"\n[Report] Exporting Calibration & Quality PDF Report to: {report_out}...", flush=True)
-        rep_title = report_title or "AutoMetashape Quality & Calibration Report"
-        chunk.exportReport(
-            path=report_out,
-            title=rep_title,
-            description="AutoMetashape Production Export",
-        )
-        print(f"  Saved Report: {report_out} ({os.path.getsize(report_out) / (1024 * 1024):.2f} MB)", flush=True)
+        try:
+            rep_title = report_title or "AutoMetashape Quality & Calibration Report"
+            chunk.exportReport(
+                path=report_out,
+                title=rep_title,
+                description="AutoMetashape Production Export",
+            )
+            print(f"  Saved Report: {report_out} ({os.path.getsize(report_out) / (1024 * 1024):.2f} MB)", flush=True)
+        except Exception as e_rep:
+            export_errors.append(f"Report:{e_rep}")
+            print(f"  [WARNING] PDF Report export issue: {e_rep}", flush=True)
+
+    if save_project_changes and project_dirty:
+        doc.save()
+        chunk = doc.chunk
+        print(f"  Updated project saved: {project_path}", flush=True)
+
+    if export_errors:
+        raise RuntimeError(f"Deliverable export failed: {'; '.join(export_errors)}")
 
     print("\n[SUCCESS] Production assets exported successfully!", flush=True)
     emit_ipc_event(IPC_COMPLETE)

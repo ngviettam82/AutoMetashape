@@ -202,6 +202,105 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Alias for --no-build-point-cloud",
     )
     parser.add_argument(
+        "--build-dem",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--build-dem) or disable (--no-build-dem) elevation model generation",
+    )
+    parser.add_argument(
+        "--build-tiled-model",
+        action="store_true",
+        default=False,
+        help="Enable hierarchical 3D Tiled Model (LOD) generation",
+    )
+    parser.add_argument(
+        "--tiled-model-format",
+        choices=["cesium", "tls", "slpk", "osgb"],
+        default="cesium",
+        help="3D Tiled Model export format (default: cesium)",
+    )
+    parser.add_argument(
+        "--export-glb",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-glb) or disable (--no-export-glb) binary GLB export",
+    )
+    parser.add_argument(
+        "--export-obj",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-obj) or disable (--no-export-obj) Wavefront OBJ export",
+    )
+    parser.add_argument(
+        "--export-fbx",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-fbx) or disable (--no-export-fbx) Autodesk FBX export",
+    )
+    parser.add_argument(
+        "--export-ply",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-ply) or disable (--no-export-ply) Stanford PLY mesh export",
+    )
+    parser.add_argument(
+        "--export-dxf",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-dxf) or disable (--no-export-dxf) AutoCAD DXF mesh export",
+    )
+    parser.add_argument(
+        "--export-dem",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-dem) or disable (--no-export-dem) GeoTIFF DEM export",
+    )
+    parser.add_argument(
+        "--export-ortho",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-ortho) or disable (--no-export-ortho) GeoTIFF orthomosaic export",
+    )
+    parser.add_argument(
+        "--export-point-cloud",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-point-cloud) or disable (--no-export-point-cloud) dense cloud export",
+    )
+    parser.add_argument(
+        "--point-cloud-format",
+        choices=["laz", "las", "ply", "e57", "xyz"],
+        default=None,
+        help="Dense point cloud export format (default: laz)",
+    )
+    parser.add_argument(
+        "--export-report",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-report) or disable (--no-export-report) PDF report export",
+    )
+    parser.add_argument("--crs", type=str, default="", help="Explicit target chunk CRS (e.g. EPSG::32648)")
+    parser.add_argument(
+        "--detect-markers", action="store_true", default=False, help="Detect coded targets before reference import"
+    )
+    parser.add_argument("--import-reference", type=str, default="", help="Path to CSV/XML GCP or reference file")
+    parser.add_argument(
+        "--classify-ground", action="store_true", default=False, help="Classify ground points on dense cloud"
+    )
+    parser.add_argument(
+        "--classify-points", action="store_true", default=False, help="Classify multiclass dense cloud points"
+    )
+    parser.add_argument("--close-holes", action="store_true", default=False, help="Close planar holes on surface mesh")
+    parser.add_argument("--smooth-mesh", action="store_true", default=False, help="Apply Laplacian smoothing to mesh")
+    parser.add_argument("--decimate-mesh", type=int, default=None, help="Target decimated polygon face count")
+    parser.add_argument(
+        "--calibrate-colors", action="store_true", default=False, help="Calibrate camera radiometry/colors"
+    )
+    parser.add_argument("--remove-lighting", action="store_true", default=False, help="Delight texture atlas")
+    parser.add_argument(
+        "--build-contours", action="store_true", default=False, help="Build topographic contours from DEM"
+    )
+    parser.add_argument(
         "--worker-limit",
         type=int,
         default=None,
@@ -342,7 +441,33 @@ def submit_batch(
     source_share: str = "",
     source_rel: str = "",
     centralized: bool = False,
-) -> int:
+    build_dem: Optional[bool] = None,
+    build_tiled_model: Optional[bool] = None,
+    tiled_model_format: Optional[str] = None,
+    export_obj: Optional[bool] = None,
+    export_glb: Optional[bool] = None,
+    export_fbx: Optional[bool] = None,
+    export_ply: Optional[bool] = None,
+    export_dxf: Optional[bool] = None,
+    export_dem: Optional[bool] = None,
+    export_ortho: Optional[bool] = None,
+    export_point_cloud: Optional[bool] = None,
+    point_cloud_format: Optional[str] = None,
+    export_report: Optional[bool] = None,
+    crs: Optional[str] = None,
+    detect_markers: Optional[bool] = None,
+    import_reference: Optional[str] = None,
+    classify_ground: Optional[bool] = None,
+    classify_points: Optional[bool] = None,
+    close_holes: Optional[bool] = None,
+    smooth_mesh: Optional[bool] = None,
+    decimate_mesh: Optional[int] = None,
+    calibrate_colors: Optional[bool] = None,
+    remove_lighting: Optional[bool] = None,
+    build_contours: Optional[bool] = None,
+    client: Any = None,
+    existing_batches: Optional[List[dict]] = None,
+) -> Optional[int]:
     """Create project, guarantee physical doc.save materialization, and submit cluster batch."""
     if Metashape is None:
         raise RuntimeError("Metashape Python module is not loaded. Must run via metashape.exe -r.")
@@ -405,15 +530,22 @@ def submit_batch(
 
     from autometashape.cluster.hardware import connect_network_client, normalize_rpc_list_response
 
-    net_client = Metashape.NetworkClient()
-    connect_network_client(net_client, server_ip, server_port)
+    owns_client = client is None
+    if owns_client:
+        net_client = Metashape.NetworkClient()
+        connect_network_client(net_client, server_ip, server_port)
+    else:
+        net_client = client
 
     try:
         norm_target = _norm_cluster_path(rel_psx)
-        raw_b = net_client.batchList()
-        existing_batches = normalize_rpc_list_response(raw_b, "batches")
+        if existing_batches is None:
+            raw_b = net_client.batchList()
+            batch_list = normalize_rpc_list_response(raw_b, "batches")
+        else:
+            batch_list = existing_batches
         aborted_ids: set[int] = set()
-        for b in existing_batches:
+        for b in batch_list:
             b_raw_path = b.get("path")
             b_canon_path = resolve_batch_canonical_path(b_raw_path, resolved_root)
             if _norm_cluster_path(b_raw_path) != norm_target and _norm_cluster_path(b_canon_path) != norm_target:
@@ -467,6 +599,41 @@ def submit_batch(
                 if blocker is None:
                     clear_stale_project_lock(resolved_root, rel_psx)
 
+        extra_parity: dict[str, Any] = {}
+        optional_overrides = {
+            "keypoint_limit": keypoint_limit,
+            "keypoint_limit_per_mpx": keypoint_limit_per_mpx,
+            "tiepoint_limit": tiepoint_limit,
+            "build_point_cloud": build_point_cloud,
+            "build_dem": build_dem,
+            "build_tiled_model": True if build_tiled_model else None,
+            "tiled_model_format": tiled_model_format if (build_tiled_model and tiled_model_format) else None,
+            "export_obj": export_obj,
+            "export_glb": export_glb,
+            "export_fbx": export_fbx,
+            "export_ply": export_ply,
+            "export_dxf": export_dxf,
+            "export_dem": export_dem,
+            "export_ortho": export_ortho,
+            "export_point_cloud": export_point_cloud,
+            "point_cloud_format": point_cloud_format if point_cloud_format else None,
+            "export_report": export_report,
+            "crs": crs.strip() if (crs and crs.strip()) else None,
+            "detect_markers": True if detect_markers else None,
+            "import_reference": import_reference.strip() if (import_reference and import_reference.strip()) else None,
+            "classify_ground": True if classify_ground else None,
+            "classify_points": True if classify_points else None,
+            "close_holes": True if close_holes else None,
+            "smooth_mesh": True if smooth_mesh else None,
+            "decimate_mesh": decimate_mesh,
+            "calibrate_colors": True if calibrate_colors else None,
+            "remove_lighting": True if remove_lighting else None,
+            "build_contours": True if build_contours else None,
+        }
+        for opt_k, opt_v in optional_overrides.items():
+            if opt_v is not None:
+                extra_parity[opt_k] = opt_v
+
         if centralized:
             if not (resume and os.path.isfile(psx_path)):
                 print("\n[INGEST] Verifying raw survey images...", flush=True)
@@ -497,14 +664,7 @@ def submit_batch(
                 "exclude_folders": exclude_folders.strip() if exclude_folders else "",
                 "metashape_mod": Metashape,
             }
-            if keypoint_limit is not None:
-                cent_kwargs["keypoint_limit"] = keypoint_limit
-            if keypoint_limit_per_mpx is not None:
-                cent_kwargs["keypoint_limit_per_mpx"] = keypoint_limit_per_mpx
-            if tiepoint_limit is not None:
-                cent_kwargs["tiepoint_limit"] = tiepoint_limit
-            if build_point_cloud is not None:
-                cent_kwargs["build_point_cloud"] = build_point_cloud
+            cent_kwargs.update(extra_parity)
 
             batch_tasks, _cent_stages, _cent_status = materialize_and_build_centralized_batch_tasks(**cent_kwargs)
             if not batch_tasks:
@@ -513,7 +673,7 @@ def submit_batch(
                     "nothing to submit.",
                     flush=True,
                 )
-                return 0
+                return None
             print(f"  Built centralized batch with {len(batch_tasks)} tasks.", flush=True)
         else:
             # ---------------------------------------------------------------------
@@ -585,14 +745,7 @@ def submit_batch(
                 task_kwargs.setdefault("custom_faces", None)
                 task_kwargs.setdefault("texture_pages", None)
                 task_kwargs.setdefault("crop_method", None)
-            if keypoint_limit is not None:
-                task_kwargs["keypoint_limit"] = keypoint_limit
-            if keypoint_limit_per_mpx is not None:
-                task_kwargs["keypoint_limit_per_mpx"] = keypoint_limit_per_mpx
-            if tiepoint_limit is not None:
-                task_kwargs["tiepoint_limit"] = tiepoint_limit
-            if build_point_cloud is not None:
-                task_kwargs["build_point_cloud"] = build_point_cloud
+            task_kwargs.update(extra_parity)
             if exclude_folders and exclude_folders.strip():
                 task_kwargs["exclude_folders"] = exclude_folders.strip()
             if source_share and source_share.strip():
@@ -635,7 +788,7 @@ def submit_batch(
         print("=" * 72, flush=True)
         return batch_id
     finally:
-        if hasattr(net_client, "disconnect"):
+        if owns_client and hasattr(net_client, "disconnect"):
             try:
                 net_client.disconnect()
             except Exception:
@@ -672,6 +825,37 @@ def main() -> int:
         return 1
 
     try:
+        cli_parity_kwargs: dict[str, Any] = {}
+        optional_cli_map = {
+            "build_dem": args.build_dem,
+            "build_tiled_model": True if args.build_tiled_model else None,
+            "tiled_model_format": args.tiled_model_format if args.build_tiled_model else None,
+            "export_obj": args.export_obj,
+            "export_glb": args.export_glb,
+            "export_fbx": args.export_fbx,
+            "export_ply": args.export_ply,
+            "export_dxf": args.export_dxf,
+            "export_dem": args.export_dem,
+            "export_ortho": args.export_ortho,
+            "export_point_cloud": args.export_point_cloud,
+            "point_cloud_format": args.point_cloud_format,
+            "export_report": args.export_report,
+            "crs": args.crs or None,
+            "detect_markers": True if args.detect_markers else None,
+            "import_reference": args.import_reference or None,
+            "classify_ground": True if args.classify_ground else None,
+            "classify_points": True if args.classify_points else None,
+            "close_holes": True if args.close_holes else None,
+            "smooth_mesh": True if args.smooth_mesh else None,
+            "decimate_mesh": args.decimate_mesh,
+            "calibrate_colors": True if args.calibrate_colors else None,
+            "remove_lighting": True if args.remove_lighting else None,
+            "build_contours": True if args.build_contours else None,
+        }
+        for pk, pv in optional_cli_map.items():
+            if pv is not None:
+                cli_parity_kwargs[pk] = pv
+
         if args.source_share:
             result_share = args.result_share or args.output
             topo = validate_dual_share_topology(
@@ -746,8 +930,9 @@ def main() -> int:
                     allow_hidden_ticket=args.allow_hidden_ticket,
                     source_share=norm_source_share,
                     centralized=args.centralized,
+                    **cli_parity_kwargs,
                 )
-                return 0 if batch_id >= 0 else 1
+                return 0 if (batch_id is None or batch_id >= 0) else 1
             if args.discovery_depth < 0:
                 print(
                     f"[FATAL ERROR] --discovery-depth must be >= 0 (got {args.discovery_depth}).",
@@ -789,64 +974,114 @@ def main() -> int:
                 return 1
 
             submitted_ids: List[int] = []
+            ok_count = 0
             failed_projects: List[str] = []
-            for proj in projects:
+            shared_client: Any = None
+            shared_batches: Optional[List[dict]] = None
+            if len(projects) > 1 and hasattr(Metashape, "NetworkClient"):
+                cand_client: Any = None
                 try:
-                    bid = submit_batch(
-                        images_dir=proj.images_dir,
-                        output_dir=proj.output_dir,
-                        project_name=args.project_name
-                        if len(projects) == 1 and args.project_name
-                        else proj.project_name,
-                        priority=args.priority,
-                        server_host=args.server,
-                        shared_root=resolved_root,
-                        resume=args.resume,
-                        no_local_scratch_staging=args.no_local_scratch_staging,
-                        preset=args.preset,
-                        worker_limit=args.worker_limit,
-                        no_guided_matching=args.no_guided_matching,
-                        ortho_resolution=args.ortho_resolution,
-                        keypoint_limit=args.keypoint_limit,
-                        keypoint_limit_per_mpx=args.keypoint_limit_per_mpx,
-                        tiepoint_limit=args.tiepoint_limit,
-                        build_point_cloud=args.build_point_cloud,
-                        exclude_folders=args.exclude_folders,
-                        force=args.force,
-                        start_paused=args.start_paused,
-                        allow_hidden_ticket=args.allow_hidden_ticket,
-                        source_share=(
-                            (
-                                proj.extra_args.get("source_share", "")
-                                if isinstance(getattr(proj, "extra_args", None), dict)
-                                else ""
-                            )
-                            or args.source_share
-                        ),
-                        centralized=args.centralized,
+                    from autometashape.cluster.hardware import (
+                        connect_network_client,
+                        normalize_rpc_list_response,
                     )
-                    if bid >= 0:
-                        submitted_ids.append(bid)
-                except Exception as proj_exc:
-                    failed_projects.append(f"{proj.project_name}: {proj_exc}")
-                    print(
-                        f"[ERROR] Failed to submit project '{proj.project_name}': {proj_exc}. Continuing...",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+
+                    srv_addr = resolve_server_address(args.server)
+                    srv_ip, srv_port = _split_host_port(srv_addr, 5840)
+                    cand_client = Metashape.NetworkClient()
+                    connect_network_client(cand_client, srv_ip, srv_port)
+                    shared_batches = normalize_rpc_list_response(cand_client.batchList(), "batches")
+                    shared_client = cand_client
+                except Exception:
+                    if cand_client is not None and hasattr(cand_client, "disconnect"):
+                        try:
+                            cand_client.disconnect()
+                        except Exception:
+                            pass
+                    shared_client = None
+                    shared_batches = None
+
+            try:
+                for proj in projects:
+                    try:
+                        call_kwargs: dict[str, Any] = {
+                            "images_dir": proj.images_dir,
+                            "output_dir": proj.output_dir,
+                            "project_name": (
+                                args.project_name if len(projects) == 1 and args.project_name else proj.project_name
+                            ),
+                            "priority": args.priority,
+                            "server_host": args.server,
+                            "shared_root": resolved_root,
+                            "resume": args.resume,
+                            "no_local_scratch_staging": args.no_local_scratch_staging,
+                            "preset": args.preset,
+                            "worker_limit": args.worker_limit,
+                            "no_guided_matching": args.no_guided_matching,
+                            "ortho_resolution": args.ortho_resolution,
+                            "keypoint_limit": args.keypoint_limit,
+                            "keypoint_limit_per_mpx": args.keypoint_limit_per_mpx,
+                            "tiepoint_limit": args.tiepoint_limit,
+                            "build_point_cloud": args.build_point_cloud,
+                            "exclude_folders": args.exclude_folders,
+                            "force": args.force,
+                            "start_paused": args.start_paused,
+                            "allow_hidden_ticket": args.allow_hidden_ticket,
+                            "source_share": (
+                                (
+                                    proj.extra_args.get("source_share", "")
+                                    if isinstance(getattr(proj, "extra_args", None), dict)
+                                    else ""
+                                )
+                                or args.source_share
+                            ),
+                            "centralized": args.centralized,
+                            **cli_parity_kwargs,
+                        }
+                        if shared_client is not None:
+                            call_kwargs["client"] = shared_client
+                            call_kwargs["existing_batches"] = shared_batches
+                        bid = submit_batch(**call_kwargs)
+                        if bid is None or bid >= 0:
+                            ok_count += 1
+                        if bid is not None and bid >= 0:
+                            submitted_ids.append(bid)
+                    except Exception as proj_exc:
+                        failed_projects.append(f"{proj.project_name}: {proj_exc}")
+                        print(
+                            f"[ERROR] Failed to submit project '{proj.project_name}': {proj_exc}. Continuing...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            finally:
+                if shared_client is not None and hasattr(shared_client, "disconnect"):
+                    try:
+                        shared_client.disconnect()
+                    except Exception:
+                        pass
+
             if failed_projects:
                 print(
                     f"[SUMMARY] Submitted {len(submitted_ids)}/{len(projects)} project(s); {len(failed_projects)} failed.",
                     file=sys.stderr,
                     flush=True,
                 )
-            return 0 if len(submitted_ids) == len(projects) else 1
+            return 0 if (not failed_projects and ok_count == len(projects)) else 1
 
         effective_root = args.root
         if args.result_share:
             effective_root = resolve_result_network_root(args.result_share, explicit_root=args.root)
         if args.output:
             effective_output = args.output
+            if (args.root or args.result_share) and effective_root:
+                if not is_subpath(normalize_share_path(args.output), normalize_share_path(effective_root)):
+                    print(
+                        f"[FATAL ERROR] --output ('{args.output}') must be inside the resolved "
+                        f"result cluster root ('{effective_root}').",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 1
         elif args.result_share:
             single_proj_name = args.project_name.strip() or extract_path_leaf_name(os.path.normpath(args.images))
             effective_output = os.path.join(os.path.normpath(args.result_share), single_proj_name)
@@ -892,8 +1127,9 @@ def main() -> int:
             start_paused=args.start_paused,
             allow_hidden_ticket=args.allow_hidden_ticket,
             centralized=args.centralized,
+            **cli_parity_kwargs,
         )
-        return 0 if batch_id >= 0 else 1
+        return 0 if (batch_id is None or batch_id >= 0) else 1
     except Exception as e:
         print(f"\n[FATAL ERROR] Cluster batch submission failed: {e}", file=sys.stderr, flush=True)
         return 1

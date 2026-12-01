@@ -252,13 +252,18 @@ def verify_obj_model(obj_path: str, min_size_bytes: int = 1000) -> Tuple[bool, L
             errors.append(f"Linked MTL material library does not exist or escapes base dir: {mtl_path or mtl_name}")
             continue
 
+        mtl_dir = os.path.dirname(mtl_path)
         try:
             with open(mtl_path, "r", encoding="utf-8", errors="ignore") as mf:
                 for mline in mf:
                     tex_file = _extract_mtl_map_kd_filename(mline)
                     if tex_file:
                         tex_parts = [p for p in tex_file.replace("\\", "/").split("/") if p]
-                        tex_path = os.path.join(base_dir, *tex_parts) if tex_parts else ""
+                        tex_path = os.path.join(mtl_dir, *tex_parts) if tex_parts else ""
+                        if tex_parts and not os.path.isfile(tex_path) and mtl_dir != base_dir:
+                            alt_path = os.path.join(base_dir, *tex_parts)
+                            if os.path.isfile(alt_path):
+                                tex_path = alt_path
                         try:
                             tex_in_base = (
                                 bool(tex_path)
@@ -281,7 +286,7 @@ def verify_obj_model(obj_path: str, min_size_bytes: int = 1000) -> Tuple[bool, L
 
 
 def verify_glb_model(glb_path: str, min_size_bytes: int = 1000) -> Tuple[bool, List[str]]:
-    """Validates Binary glTF (.glb) container structure, binary header magic, and declared byte length."""
+    """Validates Binary glTF (.glb) container structure, binary header magic, JSON chunk, and declared byte length."""
     if not os.path.isfile(glb_path):
         return False, [f"GLB file not found: {glb_path}"]
 
@@ -297,19 +302,25 @@ def verify_glb_model(glb_path: str, min_size_bytes: int = 1000) -> Tuple[bool, L
             glb_version, declared_len = struct.unpack("<II", hdr[4:12])
             if glb_version != 2:
                 return False, [f"Unsupported/invalid GLB version: expected 2, got {glb_version}"]
-            if declared_len < 12 or declared_len != size:
+            if declared_len < 20 or declared_len != size:
                 return False, [
                     f"Truncated/corrupted GLB container: header declares {declared_len} bytes, file is {size} bytes"
                 ]
-            if size >= 20:
-                hdr0 = f.read(8)
-                if len(hdr0) == 8:
-                    chunk_len, chunk_type = struct.unpack("<I4s", hdr0)
-                    if chunk_len > 0 or chunk_type != b"\x00\x00\x00\x00":
-                        if chunk_type != b"JSON" or 20 + chunk_len > declared_len:
-                            return False, [
-                                f"Invalid/truncated GLB JSON chunk header: type={chunk_type!r}, len={chunk_len}"
-                            ]
+            hdr0 = f.read(8)
+            if len(hdr0) < 8:
+                return False, ["Truncated GLB JSON chunk header"]
+            chunk_len, chunk_type = struct.unpack("<I4s", hdr0)
+            if chunk_len <= 0 or chunk_type != b"JSON" or 20 + chunk_len > declared_len:
+                return False, [f"Invalid/truncated GLB JSON chunk header: type={chunk_type!r}, len={chunk_len}"]
+            json_raw = f.read(min(chunk_len, 16 * 1024 * 1024))
+            if len(json_raw) < chunk_len:
+                return False, [f"Truncated GLB JSON chunk payload ({len(json_raw)} < {chunk_len})"]
+            try:
+                gltf_obj = json.loads(json_raw.decode("utf-8"))
+            except Exception as j_exc:
+                return False, [f"Corrupt GLB JSON chunk payload: {j_exc}"]
+            if not isinstance(gltf_obj, dict) or "asset" not in gltf_obj:
+                return False, ["GLB JSON chunk missing required 'asset' object"]
     except Exception as exc:
         return False, [f"Failed to read GLB binary header: {exc}"]
 
@@ -523,6 +534,7 @@ def verify_geotiff(
     min_height: int = 1,
     min_pixels: int = 1,
     check_degree_scale: bool = False,
+    require_spatial: bool = False,
 ) -> Tuple[bool, List[str]]:
     """Validates GeoTIFF (DEM, Orthomosaic) raster integrity, TIFF IFD0 geometry, and CRS pixel scale."""
     if not os.path.isfile(tif_path):
@@ -543,6 +555,9 @@ def verify_geotiff(
             f"GeoTIFF dimensions ({width}x{height}) below minimum ({min_width}x{min_height}, {min_pixels} px): "
             f"{tif_path}"
         ]
+
+    if require_spatial and not hdr.get("has_geotiff_spatial"):
+        return False, [f"GeoTIFF lacks embedded GeoTIFF spatial tags (ModelPixelScale/Tiepoint/GeoKey): {tif_path}"]
 
     if check_degree_scale and hdr.get("is_geographic_crs") and hdr.get("pixel_scale"):
         sx, sy, _ = hdr["pixel_scale"]
@@ -652,7 +667,20 @@ def verify_pdf_report(pdf_path: str, min_size_bytes: int = 15000) -> Tuple[bool,
     return True, []
 
 
-def verify_psx_project(psx_path: str) -> Tuple[bool, List[str]]:
+_FAST_PSX_CRC_THRESHOLD_BYTES = 16 * 1024 * 1024
+
+
+def _zip_quick_check(zf: zipfile.ZipFile, zip_path: str, deep_crc: bool = False) -> Optional[str]:
+    """Run full CRC ``testzip()`` on small archives or when ``deep_crc=True``; validate structure on large SMB zips."""
+    if deep_crc or os.path.getsize(zip_path) < _FAST_PSX_CRC_THRESHOLD_BYTES:
+        return zf.testzip()
+    # Reading central directory headers confirms zip structure without streaming multi-hundred-MB blobs over SMB.
+    if not zf.infolist():
+        return "<empty>"
+    return None
+
+
+def verify_psx_project(psx_path: str, deep_crc: bool = False) -> Tuple[bool, List[str]]:
     """Validate a Metashape .psx XML manifest, project.zip, and referenced chunk/frame zips."""
     if not os.path.isfile(psx_path):
         return False, [f"PSX file not found: {psx_path}"]
@@ -687,7 +715,7 @@ def verify_psx_project(psx_path: str) -> Tuple[bool, List[str]]:
 
     try:
         with zipfile.ZipFile(project_zip, "r") as zf:
-            bad = zf.testzip()
+            bad = _zip_quick_check(zf, project_zip, deep_crc=deep_crc)
             if bad is not None:
                 return False, [f"Corrupt ZIP entry '{bad}' in {project_zip}"]
             if "doc.xml" not in zf.namelist():
@@ -710,7 +738,7 @@ def verify_psx_project(psx_path: str) -> Tuple[bool, List[str]]:
             return False, [f"Missing Metashape chunk archive '{ch_rel}' referenced by {project_zip}"]
         try:
             with zipfile.ZipFile(ch_zip, "r") as czf:
-                c_bad = czf.testzip()
+                c_bad = _zip_quick_check(czf, ch_zip, deep_crc=deep_crc)
                 if c_bad is not None:
                     return False, [f"Corrupt ZIP entry '{c_bad}' in chunk archive {ch_zip}"]
                 if "doc.xml" in czf.namelist():
@@ -724,7 +752,7 @@ def verify_psx_project(psx_path: str) -> Tuple[bool, List[str]]:
                         if not fr_zip or not os.path.isfile(fr_zip):
                             return False, [f"Missing Metashape frame archive '{fr_rel}' referenced by chunk {ch_zip}"]
                         with zipfile.ZipFile(fr_zip, "r") as fzf:
-                            f_bad = fzf.testzip()
+                            f_bad = _zip_quick_check(fzf, fr_zip, deep_crc=deep_crc)
                             if f_bad is not None:
                                 return False, [f"Corrupt ZIP entry '{f_bad}' in frame archive {fr_zip}"]
         except Exception as exc:
@@ -934,7 +962,77 @@ def verify_project_deliverables(
     elif expected_assets and "report" in expected_assets:
         errors.append("Expected official PDF calibration report not found in deliverables directory.")
 
-    # 6. Native Metashape Project Archive (.psx + .files/project.zip)
+    # 6. Hierarchical 3D Tiled Model (Cesium 3D Tiles / TLS / SLPK / OSGB)
+    tiled_candidates: List[str] = []
+    tiled_dir_name = f"{project_name}_tiled_model" if project_name else "tiled_model"
+    tiled_dir_path = os.path.join(deliverables_dir, tiled_dir_name)
+    if os.path.isdir(tiled_dir_path):
+        tileset_p = os.path.join(tiled_dir_path, "tileset.json")
+        if os.path.isfile(tileset_p):
+            tiled_candidates.append(tileset_p)
+    for ext in (".tls", ".slpk", ".zip"):
+        cand_name = f"{tiled_dir_name}{ext}"
+        cand_p = os.path.join(deliverables_dir, cand_name)
+        if os.path.isfile(cand_p):
+            tiled_candidates.append(cand_p)
+    if tiled_candidates:
+        target_tiled = tiled_candidates[0]
+        tiled_errs: List[str] = []
+        t_size = os.path.getsize(target_tiled)
+        if target_tiled.lower().endswith(".json"):
+            try:
+                with open(target_tiled, "r", encoding="utf-8") as tfh:
+                    tdata = json.load(tfh)
+                if not isinstance(tdata, dict) or "root" not in tdata:
+                    tiled_errs.append(f"Invalid Cesium 3D Tiles tileset.json (missing 'root'): {target_tiled}")
+            except Exception as t_exc:
+                tiled_errs.append(f"Corrupt Cesium 3D Tiles tileset.json '{target_tiled}': {t_exc}")
+        elif t_size < 100:
+            tiled_errs.append(f"3D Tiled Model file is undersized ({t_size} bytes): {target_tiled}")
+        assets_checked["tiled_model"] = {
+            "filename": os.path.relpath(target_tiled, deliverables_dir).replace("\\", "/"),
+            "path": target_tiled,
+            "size_bytes": t_size,
+            "status": "PASS" if not tiled_errs else "FAIL",
+            "errors": tiled_errs,
+        }
+        if tiled_errs:
+            errors.extend(tiled_errs)
+    elif expected_assets and "tiled_model" in expected_assets:
+        errors.append("Expected 3D Tiled Model (tileset.json / .tls / .slpk) not found in deliverables directory.")
+
+    # 7. Georeference sidecars (<project>_model_georef.json and <project>.prj) when present
+    georef_json_files = [f for f in all_files if f.lower().endswith("_model_georef.json")]
+    target_georef_json = None
+    if georef_json_files:
+        if project_name:
+            pref_gj = unicodedata.normalize("NFC", f"{project_name}_model_georef.json").lower()
+            target_georef_json = next(
+                (f for f in georef_json_files if unicodedata.normalize("NFC", f).lower() == pref_gj), None
+            )
+        else:
+            target_georef_json = georef_json_files[0]
+    if target_georef_json:
+        gj_full = os.path.join(deliverables_dir, target_georef_json)
+        gj_errs: List[str] = []
+        try:
+            with open(gj_full, "r", encoding="utf-8") as gfh:
+                gdata = json.load(gfh)
+            if not isinstance(gdata, dict) or not str(gdata.get("crs_wkt") or "").strip():
+                gj_errs.append(f"Model georef JSON missing 'crs_wkt': {gj_full}")
+        except Exception as g_exc:
+            gj_errs.append(f"Corrupt model georef JSON '{gj_full}': {g_exc}")
+        assets_checked["model_georef"] = {
+            "filename": target_georef_json,
+            "path": gj_full,
+            "size_bytes": os.path.getsize(gj_full),
+            "status": "PASS" if not gj_errs else "FAIL",
+            "errors": gj_errs,
+        }
+        if gj_errs:
+            errors.extend(gj_errs)
+
+    # 8. Native Metashape Project Archive (.psx + .files/project.zip)
     psx_files = [f for f in all_files if f.lower().endswith(".psx")]
     should_check_psx = bool(expected_assets and "psx" in expected_assets) or (
         bool(psx_files) and not assets_checked and not expected_assets
@@ -989,7 +1087,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--expect",
         nargs="+",
-        choices=["obj", "glb", "dem", "ortho", "point_cloud", "report", "psx"],
+        choices=["obj", "glb", "dem", "ortho", "point_cloud", "tiled_model", "report", "psx"],
         default=None,
         help="List of deliverable asset types that must be present",
     )

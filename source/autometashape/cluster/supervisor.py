@@ -46,9 +46,11 @@ from autometashape.cluster.hardware import (
     split_host_port,
 )
 from autometashape.cluster.orchestrator import (
+    _find_blocking_batch_id,
     _safe_abort_batch,
     build_centralized_cluster_batch_tasks,
     build_monolithic_runscript_task,
+    clear_stale_project_lock,
     evaluate_cluster_batch_info,
     materialize_and_build_centralized_batch_tasks,
     safe_create_cluster_batch,
@@ -116,6 +118,7 @@ _ASSET_BOOL_KEYS = frozenset(
         "build_point_cloud",
         "build_orthomosaic",
         "build_dem",
+        "build_tiled_model",
         "export_obj",
         "export_ortho",
         "export_glb",
@@ -145,6 +148,8 @@ def _derive_default_expected_assets(extra_args: Optional[Dict[str, Any]] = None)
         assets.append("ortho")
     if _flag("export_point_cloud", False):
         assets.append("point_cloud")
+    if _flag("build_tiled_model", False):
+        assets.append("tiled_model")
     if _flag("export_report", False):
         assets.append("report")
     return assets if assets else ["psx"]
@@ -172,6 +177,7 @@ def _build_asset_export_defaults(
     eff_export_dem = _pick("export_dem", "dem" in exp_set)
     eff_export_pc = _pick("export_point_cloud", "point_cloud" in exp_set)
     eff_export_report = _pick("export_report", "report" in exp_set)
+    eff_tiled_model = _pick("build_tiled_model", "tiled_model" in exp_set)
 
     raw_conf = extra.get("filter_point_confidence")
     try:
@@ -193,6 +199,7 @@ def _build_asset_export_defaults(
         "build_point_cloud": _pick("build_point_cloud", pc_needed),
         "build_orthomosaic": _pick("build_orthomosaic", ortho_needed),
         "build_dem": _pick("build_dem", dem_needed),
+        "build_tiled_model": eff_tiled_model,
         "export_obj": eff_export_obj,
         "export_ortho": eff_export_ortho,
         "export_glb": eff_export_glb,
@@ -297,7 +304,7 @@ class ClusterSupervisor:
         if not self._scratch_dir:
             with self._scratch_lock:
                 if not self._scratch_dir:
-                    self._scratch_dir = get_optimal_local_scratch_dir()
+                    self._scratch_dir = get_optimal_local_scratch_dir(use_cache=True)
         return self._scratch_dir
 
     @scratch_dir.setter
@@ -669,6 +676,7 @@ class ClusterSupervisor:
             owned_batch_ids: set[int] = set()
             batch_status_files: Dict[int, str] = {}
             completed_results: List[Dict[str, Any]] = []
+            completed_job_ids: set[int] = set()
 
             any_centralized = any(
                 bool(j.extra_args.get("centralized")) or (j.extra_args.get("network_independent_workers") is False)
@@ -720,6 +728,8 @@ class ClusterSupervisor:
                         job.extra_args.get("network_independent_workers") is False
                     )
                     if is_centralized:
+                        if _find_blocking_batch_id(net_client, rel_psx) is None:
+                            clear_stale_project_lock(net_path or "", rel_psx)
                         forward_kwargs = _build_dispatch_forward_kwargs(
                             job,
                             build_centralized_cluster_batch_tasks,
@@ -745,6 +755,28 @@ class ClusterSupervisor:
                             metashape_mod=Metashape,
                             **forward_kwargs,
                         )
+                        if not net_tasks:
+                            print(
+                                f"  [OK] [{job.project_name}] Resumed checkpoint already satisfies all stages; "
+                                "verifying deliverables...",
+                                flush=True,
+                            )
+                            report = verify_project_deliverables(
+                                deliverables_dir=job.output_dir,
+                                project_name=job.project_name,
+                                expected_assets=job.expected_assets,
+                            )
+                            job.verification_report = report
+                            if report["status"] == "PASS":
+                                job.status = "COMPLETED"
+                            else:
+                                job.status = "VERIFICATION_FAILED"
+                                job.error_message = "; ".join(report.get("errors", []))
+                            completed_results.append(job.to_dict())
+                            completed_job_ids.add(id(job))
+                            if job.status != "COMPLETED" and self.stop_on_failure:
+                                break
+                            continue
                         raw_lim = job.extra_args.get("worker_limit")
                         eff_lim = (
                             int(raw_lim)
@@ -830,8 +862,8 @@ class ClusterSupervisor:
                 "\n[SUPERVISOR] All eligible projects dispatched. Entering parallel supervision loop...\n", flush=True
             )
             last_stage_keys: Dict[int, str] = {}
+            last_native_telemetry: Dict[int, Tuple[str, int, Any]] = {}
             consecutive_rpc_errors: Dict[int, int] = {}
-            completed_job_ids: set[int] = set()
 
             while active_batches:
                 time.sleep(poll_interval)
@@ -885,6 +917,34 @@ class ClusterSupervisor:
                                 last_stage_keys[batch_id] = stage_k
                         except Exception:
                             pass
+
+                    # Native cluster task telemetry (progress + assigned worker across multi-task batches)
+                    native_tasks = (
+                        [t for t in (b_info.get("tasks") or []) if isinstance(t, dict)]
+                        if isinstance(b_info, dict)
+                        else []
+                    )
+                    if native_tasks:
+                        active_t = next(
+                            (
+                                t
+                                for t in native_tasks
+                                if str(t.get("state", "")).lower() in ("running", "inprogress", "submitted")
+                            ),
+                            native_tasks[-1],
+                        )
+                        t_name = str(active_t.get("name") or "")
+                        t_prog = sum(float(t.get("progress") or 0.0) for t in native_tasks) / len(native_tasks)
+                        t_prog_bucket = int(t_prog // 10)
+                        t_wid = active_t.get("worker_id")
+                        sig_native = (t_name, t_prog_bucket, t_wid)
+                        if t_name and sig_native != last_native_telemetry.get(batch_id):
+                            wid_note = f", worker={t_wid}" if t_wid is not None else ""
+                            print(
+                                f"  [{job.project_name} | Batch #{batch_id}] Task: {t_name} ({t_prog:.1f}%{wid_note})",
+                                flush=True,
+                            )
+                            last_native_telemetry[batch_id] = sig_native
 
                     b_status, b_success, b_err = evaluate_cluster_batch_info(b_info)
                     if b_success:
@@ -1086,12 +1146,6 @@ def discover_dataset_projects(
             if real_p != expected_p or not _is_contained_dir(scan_root_real, real_p) or real_p in visited_real:
                 continue
             if not include_all_folders and (entry_l in excluded_names or entry_l.startswith(excluded_prefixes)):
-                if _dir_contains_images(full_p, visited_real=visited_real):
-                    print(
-                        f"  [Supervisor Notice] Skipped folder '{entry}' matching default exclusion pattern "
-                        "(pass include_all_folders=True to include).",
-                        flush=True,
-                    )
                 continue
             visited_real.add(real_p)
 
@@ -1201,10 +1255,92 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--expect",
         nargs="+",
-        choices=["obj", "glb", "dem", "ortho", "point_cloud", "report", "psx"],
+        choices=["obj", "glb", "dem", "ortho", "point_cloud", "report", "psx", "tiled_model"],
         default=None,
         help="List of deliverable asset types that must be present and verified",
     )
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Resume from existing .psx checkpoints when present (default: True)",
+    )
+    parser.add_argument(
+        "--build-dem",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--build-dem) or disable (--no-build-dem) elevation model generation",
+    )
+    parser.add_argument(
+        "--build-tiled-model",
+        action="store_true",
+        default=False,
+        help="Enable hierarchical 3D Tiled Model (LOD) generation",
+    )
+    parser.add_argument(
+        "--tiled-model-format",
+        choices=["cesium", "tls", "slpk", "osgb"],
+        default="cesium",
+        help="3D Tiled Model export format (default: cesium)",
+    )
+    parser.add_argument(
+        "--export-glb",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-glb) or disable (--no-export-glb) binary GLB export",
+    )
+    parser.add_argument(
+        "--export-obj",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-obj) or disable (--no-export-obj) Wavefront OBJ export",
+    )
+    parser.add_argument(
+        "--export-dem",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-dem) or disable (--no-export-dem) GeoTIFF DEM export",
+    )
+    parser.add_argument(
+        "--export-ortho",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-ortho) or disable (--no-export-ortho) GeoTIFF orthomosaic export",
+    )
+    parser.add_argument(
+        "--export-point-cloud",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-point-cloud) or disable (--no-export-point-cloud) dense cloud export",
+    )
+    parser.add_argument(
+        "--export-report",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--export-report) or disable (--no-export-report) PDF report export",
+    )
+    parser.add_argument("--crs", type=str, default="", help="Explicit target chunk CRS (e.g. EPSG::32648)")
+    parser.add_argument(
+        "--detect-markers", action="store_true", default=False, help="Detect coded targets before reference import"
+    )
+    parser.add_argument("--import-reference", type=str, default="", help="Path to CSV/XML GCP or reference file")
+    parser.add_argument(
+        "--classify-ground", action="store_true", default=False, help="Classify ground points on dense cloud"
+    )
+    parser.add_argument(
+        "--classify-points", action="store_true", default=False, help="Classify multiclass dense cloud points"
+    )
+    parser.add_argument("--close-holes", action="store_true", default=False, help="Close planar holes on surface mesh")
+    parser.add_argument("--smooth-mesh", action="store_true", default=False, help="Apply Laplacian smoothing to mesh")
+    parser.add_argument("--decimate-mesh", type=int, default=None, help="Target decimated polygon face count")
+    parser.add_argument(
+        "--calibrate-colors", action="store_true", default=False, help="Calibrate camera radiometry/colors"
+    )
+    parser.add_argument("--remove-lighting", action="store_true", default=False, help="Delight texture atlas")
+    parser.add_argument(
+        "--build-contours", action="store_true", default=False, help="Build topographic contours from DEM"
+    )
+    parser.add_argument("--exclude-folders", type=str, default="", help="Comma-separated subfolders to exclude")
     parser.add_argument(
         "--min-headroom-gb",
         type=float,
@@ -1341,14 +1477,46 @@ def main() -> int:
         expected_list: Optional[List[str]],
         extra_overrides: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        return {
+        merged_ov = dict(extra_overrides or {})
+        cli_opt_overrides: Dict[str, Any] = {
+            "resume": args.resume,
+            "build_dem": args.build_dem,
+            "build_tiled_model": True if args.build_tiled_model else None,
+            "tiled_model_format": args.tiled_model_format if args.build_tiled_model else None,
+            "export_glb": args.export_glb,
+            "export_obj": args.export_obj,
+            "export_dem": args.export_dem,
+            "export_ortho": args.export_ortho,
+            "export_point_cloud": args.export_point_cloud,
+            "export_report": args.export_report,
+            "crs": args.crs or None,
+            "detect_markers": True if args.detect_markers else None,
+            "import_reference": args.import_reference or None,
+            "classify_ground": True if args.classify_ground else None,
+            "classify_points": True if args.classify_points else None,
+            "close_holes": True if args.close_holes else None,
+            "smooth_mesh": True if args.smooth_mesh else None,
+            "decimate_mesh": args.decimate_mesh,
+            "calibrate_colors": True if args.calibrate_colors else None,
+            "remove_lighting": True if args.remove_lighting else None,
+            "build_contours": True if args.build_contours else None,
+            "exclude_folders": args.exclude_folders or None,
+        }
+        for k, v in cli_opt_overrides.items():
+            if v is not None:
+                merged_ov.setdefault(k, v)
+        out = {
             "ortho_resolution": args.ortho_resolution,
             **_build_asset_export_defaults(
                 expected_list,
-                extra_args=extra_overrides,
+                extra_args=merged_ov,
                 base_build_point_cloud=args.build_point_cloud,
             ),
         }
+        for k, v in cli_opt_overrides.items():
+            if v is not None and k not in out:
+                out[k] = v
+        return out
 
     net_extra: Dict[str, Any] = {}
     if args.network_enable:
