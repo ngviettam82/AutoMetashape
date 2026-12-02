@@ -1026,6 +1026,9 @@ def dispatch_abort_signal(
     if shared_root:
         aborts_dir = os.path.join(shared_root, ".cluster", ABORT_DIR_NAME)
         os.makedirs(aborts_dir, exist_ok=True)
+        from autometashape.ipc.protocol import mark_path_hidden
+
+        mark_path_hidden(os.path.dirname(aborts_dir))
         # Clear any stale acknowledgment from an earlier targeted abort before dispatching the new signal
         if clean_node != "all":
             stale_ack = os.path.join(aborts_dir, f"{safe_file_node}.abort_ack")

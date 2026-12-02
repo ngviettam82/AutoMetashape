@@ -1368,6 +1368,10 @@ def sync_staged_project_to_network(
                         raise
                     try:
                         _replace_with_retry(tmp_file, d_path)
+                        if low_item == "_autometashape_status.json":
+                            from autometashape.ipc.protocol import mark_path_hidden
+
+                            mark_path_hidden(d_path)
                     except OSError:
                         if os.path.isfile(tmp_file):
                             try:

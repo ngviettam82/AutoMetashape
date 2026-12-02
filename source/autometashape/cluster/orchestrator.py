@@ -2428,6 +2428,9 @@ def create_hidden_dispatch_ticket(
     cleanup_stale_dispatch_tickets(shared_root, protected_paths=protected_paths)
     tickets_dir = os.path.join(shared_root, ".cluster", "tickets")
     os.makedirs(tickets_dir, exist_ok=True)
+    from autometashape.ipc.protocol import mark_path_hidden
+
+    mark_path_hidden(os.path.dirname(tickets_dir))
     slug = _slugify_ticket_name(project_name)
     stem = f"{slug}_{int(time.time() * 1000)}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
     psx_path = os.path.join(tickets_dir, f"{stem}.psx")

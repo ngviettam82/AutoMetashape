@@ -725,6 +725,9 @@ def stage_cluster_update_payload(
         return ""
     cluster_dir = os.path.join(shared_root, ".cluster")
     os.makedirs(cluster_dir, exist_ok=True)
+    from autometashape.ipc.protocol import mark_path_hidden
+
+    mark_path_hidden(cluster_dir)
     payload_zip = os.path.join(cluster_dir, "update_payload.zip")
     payload_meta = os.path.join(cluster_dir, "update_payload.meta.json")
     norm_target_url = _normalize_repo_url(repo_url)
@@ -845,6 +848,9 @@ def ensure_cluster_maintenance_project(shared_root: str, worker_slug: str = "") 
     """Ensure a valid Metashape maintenance .psx exists on shared storage and clean stale locks."""
     cluster_dir = os.path.join(shared_root, ".cluster")
     os.makedirs(cluster_dir, exist_ok=True)
+    from autometashape.ipc.protocol import mark_path_hidden
+
+    mark_path_hidden(cluster_dir)
     slug = _sanitize_worker_slug(worker_slug)
     base_name = f"maintenance_{slug}" if slug else "maintenance"
     rel_path = f".cluster/{base_name}.psx" if slug else CLUSTER_MAINTENANCE_REL_PATH

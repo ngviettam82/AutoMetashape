@@ -572,6 +572,32 @@ class TestLocalScratchStagingSystem(unittest.TestCase):
             chosen = staging_mod.get_optimal_local_scratch_dir(min_free_gb=100.0)
             self.assertEqual(chosen, r"C:\AutoMetashape_Scratch")
 
+    def test_mark_path_hidden_and_atomic_status_sidecar(self) -> None:
+        """Verify mark_path_hidden sets FILE_ATTRIBUTE_HIDDEN on .cluster dirs and _autometashape_status.json."""
+        import ctypes
+        from autometashape.ipc.protocol import _write_status_sidecar_atomic, mark_path_hidden
+
+        if sys.platform != "win32":
+            self.skipTest("Windows FILE_ATTRIBUTE_HIDDEN verification")
+
+        k32 = ctypes.windll.kernel32
+        file_attr_hidden = 0x02
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = os.path.join(td, ".cluster")
+            os.makedirs(cdir, exist_ok=True)
+            self.assertTrue(mark_path_hidden(cdir))
+            self.assertTrue(bool(k32.GetFileAttributesW(cdir) & file_attr_hidden))
+
+            status_p = os.path.join(td, "_autometashape_status.json")
+            _write_status_sidecar_atomic(status_p, {"stage_key": "ingest", "progress": 10.0})
+            self.assertTrue(os.path.isfile(status_p))
+            self.assertTrue(bool(k32.GetFileAttributesW(status_p) & file_attr_hidden))
+
+            # Repeating atomic replace over an already-hidden sidecar must succeed without PermissionError
+            _write_status_sidecar_atomic(status_p, {"stage_key": "align", "progress": 50.0})
+            self.assertTrue(bool(k32.GetFileAttributesW(status_p) & file_attr_hidden))
+
 
 if __name__ == "__main__":
     unittest.main()

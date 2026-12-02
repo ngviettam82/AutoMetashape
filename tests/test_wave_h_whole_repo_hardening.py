@@ -5283,8 +5283,10 @@ class TestWaveHClusterAndToolsHardening(unittest.TestCase):
 
                 # 3. Re-run race: target has R0 completed; both W4 and W5 start with snap(R0);
                 # W5 finishes first; W4 is blocked by run_id/timestamp advancement!
-                with open(status_p, "w", encoding="utf-8") as sf:
-                    json.dump({"status": "completed", "timestamp": 100.0, "run_id": "R0", "worker_node": "N0"}, sf)
+                ipc_mod._write_status_sidecar_atomic(
+                    status_p,
+                    {"status": "completed", "timestamp": 100.0, "run_id": "R0", "worker_node": "N0"},
+                )
                 snap_r0 = stg_mod.snapshot_completed_status(net_dir, status_path=status_p)
                 st4 = os.path.join(td, "scratch_w4")
                 st5 = os.path.join(td, "scratch_w5")
@@ -5317,8 +5319,10 @@ class TestWaveHClusterAndToolsHardening(unittest.TestCase):
                     self.assertEqual(f.read(), b"W5_WINNER_RERUN")
 
                 # 4. Legacy completed sidecar without run_id still blocks older worker
-                with open(status_p, "w", encoding="utf-8") as sf:
-                    json.dump({"status": "completed", "timestamp": 500.0, "worker_node": "LEGACY"}, sf)
+                ipc_mod._write_status_sidecar_atomic(
+                    status_p,
+                    {"status": "completed", "timestamp": 500.0, "worker_node": "LEGACY"},
+                )
                 with redirect_stdout(io.StringIO()):
                     self.assertFalse(
                         stg_mod.sync_staged_project_to_network(

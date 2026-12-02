@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -15,6 +16,28 @@ import sys
 import threading
 import time
 from typing import Any
+
+_WIN32_FILE_ATTRIBUTE_HIDDEN = 0x02
+_WIN32_INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+
+
+def mark_path_hidden(path: str) -> bool:
+    """Best-effort set Windows ``FILE_ATTRIBUTE_HIDDEN`` on internal files or ``.cluster`` dirs."""
+    if sys.platform != "win32" or not path or not os.path.exists(path):
+        return False
+    try:
+        windll = getattr(ctypes, "windll", None)
+        kernel32 = getattr(windll, "kernel32", None)
+        if kernel32 is None:
+            return False
+        attrs = int(kernel32.GetFileAttributesW(path))
+        if attrs == _WIN32_INVALID_FILE_ATTRIBUTES or attrs < 0:
+            return False
+        if (attrs & _WIN32_FILE_ATTRIBUTE_HIDDEN) != 0:
+            return True
+        return bool(kernel32.SetFileAttributesW(path, attrs | _WIN32_FILE_ATTRIBUTE_HIDDEN))
+    except Exception:
+        return False
 
 # ---------------------------------------------------------------------------
 # Machine-Readable IPC Milestone Protocol Sentinels
@@ -160,9 +183,11 @@ def _write_status_sidecar_atomic(status_path: str, data: dict) -> None:
         try:
             with open(tmp_path, "w", encoding="utf-8") as sf:
                 json.dump(data, sf, indent=2, ensure_ascii=False)
+            mark_path_hidden(tmp_path)
             for attempt in range(3):
                 try:
                     os.replace(tmp_path, status_path)
+                    mark_path_hidden(status_path)
                     return
                 except PermissionError:
                     if attempt < 2:
