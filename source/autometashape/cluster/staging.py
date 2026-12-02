@@ -28,6 +28,9 @@ _WIN32_DRIVE_REMOVABLE = 2
 _WIN32_DRIVE_FIXED = 3
 _WIN32_DRIVE_REMOTE = 4
 _WIN32_DRIVE_CDROM = 5
+_WIN32_STYPE_DISKTREE = 0x0
+_WIN32_STYPE_SPECIAL = 0x80000000
+_WIN32_BUILTIN_PROFILE_SHARES = frozenset({"users", "public"})
 
 # Win32 IOCTL_STORAGE_QUERY_PROPERTY & STORAGE_BUS_TYPE constants (winioctl.h)
 _IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
@@ -138,12 +141,133 @@ def _query_windows_drive_bus_info(drive_root: str) -> tuple[bool, int] | None:
         return None
 
 
-def _is_fixed_local_windows_drive(drive_root: str) -> bool:
-    """Return True when ``drive_root`` is an internal fixed local volume.
+def _extract_shared_drive_letters(
+    shares: list[tuple[str, int, str]],
+    system_drive: str = "C",
+) -> frozenset[str]:
+    """Return uppercase drive letters whose fixed volumes are exported via non-special SMB shares.
 
-    Rejects mapped SMB shares (``DRIVE_REMOTE``), removable flash/optical media, and
+    Skips administrative/IPC/print shares (``STYPE_SPECIAL`` or non-disktree) and Windows built-in
+    user profile shares (``Users``, ``Public``) on the OS system drive. Excludes any drive exported at
+    its root (e.g. ``Data -> D:\\``) or any non-system drive hosting a persistent SMB disk share.
+    """
+    sys_clean = (system_drive or "C").strip()
+    sys_letter = sys_clean[0].upper() if sys_clean and sys_clean[0].isalpha() else "C"
+    excluded: set[str] = set()
+    for netname, share_type, local_path in shares:
+        stype_int = int(share_type)
+        if (stype_int & _WIN32_STYPE_SPECIAL) != 0 or (stype_int & 0x0FFFFFFF) != _WIN32_STYPE_DISKTREE:
+            continue
+        lp = str(local_path or "").strip()
+        if len(lp) < 2 or not lp[0].isalpha() or lp[1] != ":":
+            continue
+        letter = lp[0].upper()
+        norm_rel = lp[2:].replace("/", "\\").strip("\\").lower()
+        norm_net = str(netname or "").strip().lower()
+        if norm_net in _WIN32_BUILTIN_PROFILE_SHARES and letter == sys_letter and norm_rel in ("users", "users\\public"):
+            continue
+        if norm_rel == "" or letter != sys_letter:
+            excluded.add(letter)
+    return frozenset(excluded)
+
+
+def _query_windows_local_smb_shares() -> list[tuple[str, int, str]]:
+    """Query local Windows SMB shares as ``(netname, share_type, local_path)`` without subprocess calls."""
+    if sys.platform != "win32":
+        return []
+    windll = getattr(ctypes, "windll", None)
+    netapi32 = getattr(windll, "netapi32", None)
+    # Preserve test isolation when callers stub ctypes.windll with kernel32 only
+    if netapi32 is None or not hasattr(ctypes, "Structure"):
+        return []
+
+    import ctypes.wintypes as wt
+
+    class _ShareInfo2(ctypes.Structure):
+        _fields_ = [
+            ("shi2_netname", wt.LPWSTR),
+            ("shi2_type", wt.DWORD),
+            ("shi2_remark", wt.LPWSTR),
+            ("shi2_permissions", wt.DWORD),
+            ("shi2_max_uses", wt.DWORD),
+            ("shi2_current_uses", wt.DWORD),
+            ("shi2_path", wt.LPWSTR),
+            ("shi2_passwd", wt.LPWSTR),
+        ]
+
+    buf = ctypes.c_void_p()
+    entries_read = wt.DWORD()
+    total_entries = wt.DWORD()
+    resume_handle = wt.DWORD()
+    try:
+        rc = netapi32.NetShareEnum(
+            None,
+            2,
+            ctypes.byref(buf),
+            0xFFFFFFFF,
+            ctypes.byref(entries_read),
+            ctypes.byref(total_entries),
+            ctypes.byref(resume_handle),
+        )
+        if rc == 0 and buf.value:
+            arr = ctypes.cast(buf, ctypes.POINTER(_ShareInfo2))
+            shares: list[tuple[str, int, str]] = []
+            for idx in range(entries_read.value):
+                entry = arr[idx]
+                shares.append((str(entry.shi2_netname or ""), int(entry.shi2_type), str(entry.shi2_path or "")))
+            return shares
+    except Exception:
+        pass
+    finally:
+        if buf.value:
+            try:
+                netapi32.NetApiBufferFree(buf)
+            except Exception:
+                pass
+
+    # Fallback for non-admin sessions when NetShareEnum level 2 returns ERROR_ACCESS_DENIED (5)
+    try:
+        import winreg
+
+        reg_shares: list[tuple[str, int, str]] = []
+        reg_path = r"SYSTEM\CurrentControlSet\Services\LanmanServer\Shares"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path) as key:
+            idx = 0
+            while True:
+                try:
+                    val_name, raw_vals, _ = winreg.EnumValue(key, idx)
+                    idx += 1
+                except OSError:
+                    break
+                share_name = str(val_name or "")
+                share_path = ""
+                share_type = _WIN32_STYPE_DISKTREE
+                if isinstance(raw_vals, (list, tuple)):
+                    for item in raw_vals:
+                        s_item = str(item)
+                        if s_item.startswith("Path="):
+                            share_path = s_item[5:]
+                        elif s_item.startswith("Type="):
+                            try:
+                                share_type = int(s_item[5:])
+                            except ValueError:
+                                share_type = _WIN32_STYPE_DISKTREE
+                        elif s_item.startswith("ShareName=") and s_item[10:]:
+                            share_name = s_item[10:]
+                if share_name or share_path:
+                    reg_shares.append((share_name, share_type, share_path))
+        return reg_shares
+    except Exception:
+        return []
+
+
+def _is_fixed_local_windows_drive(drive_root: str) -> bool:
+    """Return True when ``drive_root`` is an unshared internal fixed local volume.
+
+    Rejects mapped SMB shares (``DRIVE_REMOTE``), removable flash/optical media,
     external USB/FireWire/SD/MMC drives (such as external USB SSD/NVMe enclosures that
-    Windows reports as ``DRIVE_FIXED`` to ``GetDriveTypeW``).
+    Windows reports as ``DRIVE_FIXED`` to ``GetDriveTypeW``), and internal drives
+    exported as local SMB shares (e.g. ``D:\\`` shared as ``\\\\HOST\\DATA``).
     """
     if sys.platform != "win32":
         return True
@@ -158,13 +282,19 @@ def _is_fixed_local_windows_drive(drive_root: str) -> bool:
             return False
 
         # External USB SSD/NVMe enclosures report DRIVE_FIXED (3) to GetDriveTypeW;
-        # only query the physical storage bus type on DRIVE_FIXED volumes.
+        # only query the physical storage bus type and local SMB share export status on DRIVE_FIXED volumes.
         if drive_type == _WIN32_DRIVE_FIXED:
             bus_info = _query_windows_drive_bus_info(drive_root)
             if bus_info is not None:
                 removable_media, bus_type = bus_info
                 if removable_media or bus_type in _EXTERNAL_STORAGE_BUS_TYPES:
                     return False
+            shared_drives = _extract_shared_drive_letters(
+                _query_windows_local_smb_shares(),
+                system_drive=os.environ.get("SystemDrive", "C:"),
+            )
+            if drive_root and drive_root[0].upper() in shared_drives:
+                return False
         return True
     except Exception:
         return True
@@ -233,11 +363,11 @@ def clear_scratch_dir_cache() -> None:
 
 
 def get_optimal_local_scratch_dir(min_free_gb: float = 100.0, use_cache: bool = False) -> str:
-    """Dynamically discover and prepare the highest-capacity fast local drive for scratch data.
+    """Dynamically discover and prepare the highest-capacity fast unshared local drive for scratch data.
 
-    Prioritizes fast non-system drives (e.g. D:, E:, G:) with the highest available free
+    Prioritizes unshared fast non-system drives (e.g. D:, E:, G:) with the highest available free
     space to avoid filling the OS drive during massive out-of-core depth map and octree
-    meshing passes. Falls back safely to the system drive or %TEMP%.
+    meshing passes, while skipping locally SMB-shared volumes. Falls back safely to the system drive or %TEMP%.
 
     Args:
         min_free_gb: Minimum desired free space threshold in gigabytes (default: 100.0 GB).

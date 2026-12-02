@@ -499,6 +499,79 @@ class TestLocalScratchStagingSystem(unittest.TestCase):
             self.assertEqual((old_d, new_d), ("2", "0"))
             self.assertTrue(os.path.isfile(os.path.join(stage_dir, "DirectSite.files", "0", "chunk.zip")))
 
+    def test_extract_shared_drive_letters_excludes_data_shares_not_builtin_users(self) -> None:
+        """Verify SMB-shared non-system/root drives are excluded while special and Users shares are ignored."""
+        from autometashape.cluster.staging import _extract_shared_drive_letters
+
+        shares = [
+            ("ADMIN$", 0x80000000, r"C:\WINDOWS"),
+            ("C$", 0x80000000, r"C:\\"),
+            ("D$", 0x80000000, r"D:\\"),
+            ("IPC$", 0x80000003, ""),
+            ("Users", 0x0, r"C:\Users"),
+            ("Public", 0x0, r"C:\Users\Public"),
+            ("Data", 0x0, r"D:\\"),
+            ("ResultSSD", 0x0, r"E:\ClusterResult"),
+        ]
+        excluded = _extract_shared_drive_letters(shares, system_drive="C:")
+        self.assertEqual(excluded, frozenset({"D", "E"}))
+
+        # Full-root share on system drive is excluded too, while C:\CustomSubdir does not exclude C:
+        root_sys_excluded = _extract_shared_drive_letters(
+            [("SysRoot", 0x0, r"C:\\")], system_drive="C:"
+        )
+        self.assertEqual(root_sys_excluded, frozenset({"C"}))
+        subdir_sys = _extract_shared_drive_letters(
+            [("SubDir", 0x0, r"C:\TempShare")], system_drive="C:"
+        )
+        self.assertEqual(subdir_sys, frozenset())
+
+    def test_scratch_drive_excludes_locally_shared_non_system_drive(self) -> None:
+        """Verify CTUAV-style topology (D: shared via SMB Data, C: unshared) picks C: for local scratch."""
+        from types import SimpleNamespace
+        from autometashape.cluster import staging as staging_mod
+
+        fake_kernel32 = MagicMock()
+        fake_kernel32.GetDriveTypeW.return_value = 3  # DRIVE_FIXED for both C: and D:
+        fake_ctypes = SimpleNamespace(windll=SimpleNamespace(kernel32=fake_kernel32))
+
+        mock_usages = {
+            "C:\\": (2000 * (1024**3), 400 * (1024**3), 1600 * (1024**3)),
+            "D:\\": (2000 * (1024**3), 140 * (1024**3), 1860 * (1024**3)),
+        }
+
+        def _fake_usage(path: str):
+            for prefix, u_vals in mock_usages.items():
+                if path.upper().startswith(prefix):
+                    return SimpleNamespace(total=u_vals[0], used=u_vals[1], free=u_vals[2])
+            return SimpleNamespace(total=100 * (1024**3), used=90 * (1024**3), free=10 * (1024**3))
+
+        shares = [
+            ("ADMIN$", 0x80000000, r"C:\WINDOWS"),
+            ("C$", 0x80000000, r"C:\\"),
+            ("D$", 0x80000000, r"D:\\"),
+            ("Data", 0x0, r"D:\\"),
+            ("Users", 0x0, r"C:\Users"),
+        ]
+
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch.object(staging_mod, "ctypes", fake_ctypes),
+            patch.object(staging_mod, "_query_windows_drive_bus_info", return_value=(False, 17)),
+            patch.object(staging_mod, "_query_windows_local_smb_shares", return_value=shares),
+            patch.dict(os.environ, {"SystemDrive": "C:"}),
+            patch("os.path.exists", side_effect=lambda p: p.upper() in ("C:\\", "D:\\")),
+            patch("shutil.disk_usage", side_effect=_fake_usage),
+            patch("os.makedirs"),
+            patch("builtins.open", unittest.mock.mock_open()),
+            patch("os.path.isfile", return_value=True),
+            patch("os.remove"),
+        ):
+            self.assertFalse(staging_mod._is_fixed_local_windows_drive("D:\\"))
+            self.assertTrue(staging_mod._is_fixed_local_windows_drive("C:\\"))
+            chosen = staging_mod.get_optimal_local_scratch_dir(min_free_gb=100.0)
+            self.assertEqual(chosen, r"C:\AutoMetashape_Scratch")
+
 
 if __name__ == "__main__":
     unittest.main()
