@@ -176,6 +176,13 @@ class TestFleetUpdater(unittest.TestCase):
         no_force_args = parser.parse_args(["--no-force"])
         self.assertFalse(no_force_args.force)
 
+        # Test root migration flags
+        mig_args = parser.parse_args(
+            ["--set-root", r"\\SRV\DATA", "--set-source-root", r"\\SRV\RAW"]
+        )
+        self.assertEqual(mig_args.set_root, r"\\SRV\DATA")
+        self.assertEqual(mig_args.set_source_root, r"\\SRV\RAW")
+
     def test_generate_worker_updater_code_node_lock(self) -> None:
         """Verify target worker node hostname lock is generated in script."""
         code = generate_worker_updater_code("https://example.com/repo.zip", expected_hostname="Node-Alpha")
@@ -577,6 +584,130 @@ class TestFleetUpdater(unittest.TestCase):
         mock_client.setBatchPaused.assert_not_called()
         mock_client.setWorkerPaused.assert_not_called()
         mock_client.createBatch.assert_not_called()
+
+    def test_generate_worker_updater_code_migrates_worker_config(self) -> None:
+        """Verify generated updater script updates worker_config.json atomically and preserves other keys."""
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo_dir = os.path.join(tmp_dir, "repo")
+            user_dir = os.path.join(tmp_dir, "user")
+            new_root = os.path.join(tmp_dir, "DATA")
+            new_src = os.path.join(tmp_dir, "RAW")
+            cluster_dir = os.path.join(new_root, ".cluster")
+            os.makedirs(repo_dir, exist_ok=True)
+            os.makedirs(user_dir, exist_ok=True)
+            os.makedirs(cluster_dir, exist_ok=True)
+            os.makedirs(new_src, exist_ok=True)
+
+            cfg_path = os.path.join(repo_dir, "worker_config.json")
+            orig_cfg = {
+                "host": "10.5.10.202",
+                "port": "5840",
+                "root": r"\\10.5.10.202\catp",
+                "cpu_enable": 0,
+                "gpu_mask": "2",
+                "gpu_mask_explicit": True,
+            }
+            with open(cfg_path, "w", encoding="utf-8") as cf:
+                json.dump(orig_cfg, cf, indent=2)
+
+            code = generate_worker_updater_code(
+                "https://example.com/repo.zip",
+                expected_hostname="",
+                shared_cluster_dir=cluster_dir,
+                result_filename="res.txt",
+                new_root=new_root,
+                new_source_root=new_src,
+            )
+            env_patch = {
+                "AUTOMETASHAPE_DIR": repo_dir,
+                "USERPROFILE": user_dir,
+                "AUTOMETASHAPE_CONFIG_DIR": "",
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                exec(compile(code, "<updater>", "exec"), {})
+
+            with open(cfg_path, "r", encoding="utf-8") as cf:
+                updated = json.load(cf)
+            self.assertEqual(updated["root"], new_root)
+            self.assertEqual(updated["source_root"], new_src)
+            self.assertEqual(updated["host"], "10.5.10.202")
+            self.assertEqual(updated["port"], "5840")
+            self.assertEqual(updated["cpu_enable"], 0)
+            self.assertEqual(updated["gpu_mask"], "2")
+            self.assertTrue(updated["gpu_mask_explicit"])
+            self.assertTrue(os.path.isfile(os.path.join(repo_dir, UPDATE_SIGNAL_FILENAME)))
+
+    def test_generate_worker_updater_code_rejects_unreachable_new_root(self) -> None:
+        """Verify unreachable new_root raises RuntimeError without modifying worker_config.json."""
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo_dir = os.path.join(tmp_dir, "repo")
+            os.makedirs(repo_dir, exist_ok=True)
+            cfg_path = os.path.join(repo_dir, "worker_config.json")
+            orig_cfg = {"host": "10.5.10.202", "port": "5840", "root": r"\\10.5.10.202\catp", "cpu_enable": 0}
+            with open(cfg_path, "w", encoding="utf-8") as cf:
+                json.dump(orig_cfg, cf)
+
+            missing_root = os.path.join(tmp_dir, "NONEXISTENT_DATA_SHARE")
+            code = generate_worker_updater_code(
+                "https://example.com/repo.zip",
+                expected_hostname="",
+                new_root=missing_root,
+            )
+            with patch.dict(
+                os.environ,
+                {"AUTOMETASHAPE_DIR": repo_dir, "AUTOMETASHAPE_CONFIG_DIR": ""},
+                clear=False,
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    exec(compile(code, "<updater>", "exec"), {})
+            self.assertIn("unreachable", str(ctx.exception))
+            with open(cfg_path, "r", encoding="utf-8") as cf:
+                self.assertEqual(json.load(cf), orig_cfg)
+            self.assertFalse(os.path.isfile(os.path.join(repo_dir, UPDATE_SIGNAL_FILENAME)))
+
+    def test_update_remote_worker_uses_absolute_maintenance_path_on_set_root(self) -> None:
+        """Verify update_remote_worker uses absolute UNC project path in createBatch when new_root is set."""
+        import zipfile
+
+        mock_client = MagicMock()
+        mock_client.workerList.side_effect = [
+            {"workers": [{"worker_id": 1, "hostname": "Admin-pc", "hostaddr": "10.5.10.254:5000", "state": "ready"}]},
+            {"workers": [{"worker_id": 1, "hostname": "Admin-pc", "hostaddr": "10.5.10.254:5000", "state": "ready"}]},
+        ]
+        mock_client.createBatch.return_value = 77
+        mock_client.batchList.return_value = {"batches": [{"batch_id": 77, "state": "completed"}]}
+
+        mock_metashape = MagicMock()
+        mock_task = MagicMock()
+        mock_task.toNetworkTask.return_value = MagicMock()
+        mock_metashape.Tasks.RunScript.return_value = mock_task
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            staged_zip = os.path.join(tmp_dir, ".cluster", "update_payload.zip")
+            os.makedirs(os.path.dirname(staged_zip), exist_ok=True)
+            with zipfile.ZipFile(staged_zip, "w") as zf:
+                zf.writestr("AutoMetashape-main/launch_worker.bat", "@echo off\n" + ("rem pad\n" * 250))
+
+            with (
+                patch("autometashape.cluster.updater.Metashape", mock_metashape),
+                patch("autometashape.cluster.updater.stage_cluster_update_payload", return_value=staged_zip),
+            ):
+                res = update_remote_worker(
+                    client=mock_client,
+                    worker_id_or_name=1,
+                    shared_root=tmp_dir,
+                    timeout=5.0,
+                    restart=False,
+                    poll_interval=0.01,
+                    new_root=tmp_dir,
+                )
+        self.assertTrue(res["success"])
+        expected_abs = tmp_dir.replace("\\", "/").rstrip("/") + "/.cluster/maintenance_admin-pc_1.psx"
+        self.assertEqual(mock_client.createBatch.call_args[0][0], expected_abs)
 
 
 if __name__ == "__main__":

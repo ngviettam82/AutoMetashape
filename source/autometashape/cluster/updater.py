@@ -525,22 +525,36 @@ def _read_payload_meta_sha256(shared_root: str) -> str:
         return ""
 
 
+def _resolve_maintenance_batch_path(shared_root: str, rel_project: str, use_absolute: bool = False) -> str:
+    """Return maintenance batch project path, using forward-slash UNC path during root migration."""
+    clean_rel = str(rel_project or "").replace("\\", "/").lstrip("/")
+    if not use_absolute or not shared_root:
+        return clean_rel
+    clean_root = str(shared_root or "").replace("\\", "/").rstrip("/")
+    return f"{clean_root}/{clean_rel}" if clean_rel else clean_root
+
+
 def generate_worker_updater_code(
     repo_url: str = DEFAULT_REPO_ARCHIVE_URL,
     expected_hostname: str = "",
     shared_cluster_dir: str = "",
     expected_sha256: str = "",
     result_filename: str = "",
+    new_root: str = "",
+    new_source_root: str = "",
 ) -> str:
     """Generate lightweight Python code executed on the remote worker node via RunScript.
 
     Writes the .update_pending signal file and shared status so the local persistent
     supervisor (launch_worker.py) can safely pull the codebase, mirror with Git-parity,
-    and re-execute its process image upon quitWorker.
+    and re-execute its process image upon quitWorker. Optionally migrates persisted
+    worker_config.json shared root / source_root before triggering restart.
     """
     clean_expected = expected_hostname.strip().lower()
     clean_sha = expected_sha256.strip().lower()
     clean_result_filename = os.path.basename(result_filename.strip()) if result_filename.strip() else ""
+    clean_new_root = new_root.strip()
+    clean_new_source_root = new_source_root.strip()
     return f"""import ipaddress
 import json
 import os
@@ -585,6 +599,52 @@ if not has_known_dir and os.path.isdir(default_dir):
     has_known_dir = True
 os.makedirs(target_dir, exist_ok=True)
 log.append(f"Target AutoMetashape directory: {{target_dir}}")
+
+# 1b. Optionally migrate worker_config.json root / source_root before restart
+new_root_val = {clean_new_root!r}
+new_source_root_val = {clean_new_source_root!r}
+if new_root_val or new_source_root_val:
+    if new_root_val and not os.path.isdir(new_root_val):
+        raise RuntimeError(f"Configured new root is unreachable on {{node_name}}: {{new_root_val}}")
+    if new_source_root_val and not os.path.isdir(new_source_root_val):
+        raise RuntimeError(f"Configured new source_root is unreachable on {{node_name}}: {{new_source_root_val}}")
+    cfg_candidates = []
+    env_cfg_dir = os.environ.get("AUTOMETASHAPE_CONFIG_DIR", "").strip()
+    if env_cfg_dir:
+        cfg_candidates.append(os.path.join(os.path.abspath(env_cfg_dir), "worker_config.json"))
+    cfg_candidates.append(os.path.join(target_dir, "worker_config.json"))
+    cfg_candidates.append(os.path.join(user_profile, ".autometashape", "worker_config.json"))
+    dedup_cands = []
+    seen_cands = set()
+    for cand in cfg_candidates:
+        norm_c = os.path.normcase(os.path.abspath(cand))
+        if norm_c not in seen_cands:
+            seen_cands.add(norm_c)
+            dedup_cands.append(cand)
+    existing_cfgs = [c for c in dedup_cands if os.path.isfile(c)]
+    cfg_targets = existing_cfgs or [os.path.join(target_dir, "worker_config.json")]
+    for cfg_p in cfg_targets:
+        cfg_data = {{}}
+        if os.path.isfile(cfg_p):
+            with open(cfg_p, "r", encoding="utf-8") as cf:
+                loaded_cfg = json.load(cf)
+            if isinstance(loaded_cfg, dict):
+                cfg_data = loaded_cfg
+        old_root_val = cfg_data.get("root", "")
+        old_src_val = cfg_data.get("source_root", "")
+        if new_root_val:
+            cfg_data["root"] = new_root_val
+        if new_source_root_val:
+            cfg_data["source_root"] = new_source_root_val
+        os.makedirs(os.path.dirname(os.path.abspath(cfg_p)), exist_ok=True)
+        tmp_cfg = f"{{cfg_p}}.tmp.{{os.getpid()}}"
+        with open(tmp_cfg, "w", encoding="utf-8") as cf:
+            json.dump(cfg_data, cf, indent=2, ensure_ascii=False)
+        os.replace(tmp_cfg, cfg_p)
+        log.append(
+            f"Migrated worker_config {{cfg_p}}: root={{old_root_val!r}}->{{cfg_data.get('root', '')!r}}, "
+            f"source_root={{old_src_val!r}}->{{cfg_data.get('source_root', '')!r}}"
+        )
 
 # 2. Write .update_pending signal file atomically in target directory (plus temp fallback for custom dirs)
 flag_file = os.path.join(target_dir, {UPDATE_SIGNAL_FILENAME!r})
@@ -917,6 +977,8 @@ def update_remote_worker(
     restart: bool = True,
     poll_interval: float = 2.0,
     force: bool = True,
+    new_root: str = "",
+    new_source_root: str = "",
 ) -> dict:
     """Dispatches remote update to a specific worker node with cluster isolation and force-abort capability.
 
@@ -930,6 +992,8 @@ def update_remote_worker(
         poll_interval: Seconds between status polls.
         force: If True (default), aborts any active reconstruction processing on the worker so it can update
             immediately. If False, skips busy workers to preserve ongoing processing.
+        new_root: Optional new shared storage root to persist in worker_config.json before restart.
+        new_source_root: Optional new source storage root to persist in worker_config.json before restart.
 
     Returns:
         Dictionary detailing success status, batch ID, relaunch confirmation, logs, or error details.
@@ -1181,8 +1245,13 @@ def update_remote_worker(
                     pass
 
         # 5. Ensure per-worker maintenance project
+        clean_new_root = str(new_root or "").strip()
+        clean_new_source_root = str(new_source_root or "").strip()
         res_filename = f"{_sanitize_worker_slug(f'{node_hname}_{wid}')}_update_result.txt"
         rel_project = ensure_cluster_maintenance_project(shared_root, worker_slug=f"{node_hname}_{wid}")
+        batch_project = _resolve_maintenance_batch_path(
+            shared_root, rel_project, use_absolute=bool(clean_new_root)
+        )
 
         # 6. Build RunScript task locked to target worker's hostname and shared LAN cache
         task = Metashape.Tasks.RunScript()
@@ -1192,13 +1261,15 @@ def update_remote_worker(
             shared_cluster_dir=cluster_shared_dir,
             expected_sha256=payload_sha,
             result_filename=res_filename,
+            new_root=clean_new_root,
+            new_source_root=clean_new_source_root,
         )
         net_task = task.toNetworkTask()
 
-        # 7. Abort any stale maintenance batch on rel_project and create new batch locked to 1 worker
-        _abort_stale_maintenance_batches(client, rel_project)
+        # 7. Abort any stale maintenance batch on batch_project and create new batch locked to 1 worker
+        _abort_stale_maintenance_batches(client, batch_project)
         try:
-            batch_id = client.createBatch(rel_project, [net_task])
+            batch_id = client.createBatch(batch_project, [net_task])
             result["batch_id"] = batch_id
             if hasattr(client, "setBatchWorkerLimit"):
                 try:
@@ -1350,6 +1421,8 @@ def update_all_workers_parallel(
     poll_interval: float = 2.0,
     force: bool = True,
     exclude_coordinator: bool = True,
+    new_root: str = "",
+    new_source_root: str = "",
 ) -> list[dict]:
     """Dispatches update signals and lifecycle restarts across all online workers in parallel."""
     if Metashape is None or client is None:
@@ -1670,10 +1743,15 @@ def update_all_workers_parallel(
                         except Exception:
                             pass
 
+            clean_new_root = str(new_root or "").strip()
+            clean_new_source_root = str(new_source_root or "").strip()
             res_filename = f"{_sanitize_worker_slug(f'{hname}_{wid}')}_update_result.txt"
             node_res["result_filename"] = res_filename
             rel_project = ensure_cluster_maintenance_project(shared_root, worker_slug=f"{hname}_{wid}")
-            _abort_stale_maintenance_batches(client, rel_project)
+            batch_project = _resolve_maintenance_batch_path(
+                shared_root, rel_project, use_absolute=bool(clean_new_root)
+            )
+            _abort_stale_maintenance_batches(client, batch_project)
 
             try:
                 task = Metashape.Tasks.RunScript()
@@ -1683,9 +1761,11 @@ def update_all_workers_parallel(
                     shared_cluster_dir=cluster_shared_dir,
                     expected_sha256=payload_sha,
                     result_filename=res_filename,
+                    new_root=clean_new_root,
+                    new_source_root=clean_new_source_root,
                 )
                 net_task = task.toNetworkTask()
-                batch_id = client.createBatch(rel_project, [net_task])
+                batch_id = client.createBatch(batch_project, [net_task])
                 node_res["batch_id"] = batch_id
                 if hasattr(client, "setBatchWorkerLimit"):
                     client.setBatchWorkerLimit(batch_id, 1)

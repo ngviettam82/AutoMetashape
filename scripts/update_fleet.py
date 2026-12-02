@@ -65,6 +65,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Shared network storage UNC path (e.g. \\\\HOST_PC\\SharedMetashape)",
     )
     parser.add_argument(
+        "--set-root",
+        dest="set_root",
+        type=str,
+        default="",
+        help="Persist a new shared storage UNC path into worker_config.json before restarting workers",
+    )
+    parser.add_argument(
+        "--set-source-root",
+        dest="set_source_root",
+        type=str,
+        default="",
+        help="Persist a new data source UNC path into worker_config.json before restarting workers",
+    )
+    parser.add_argument(
         "--node",
         type=str,
         default="",
@@ -182,6 +196,8 @@ def main() -> int:
 
         root_val = args.root.strip()
         if not root_val:
+            root_val = args.set_root.strip()
+        if not root_val:
             root_val = os.environ.get("AUTOMETASHAPE_CLUSTER_ROOT", "").strip()
         if not root_val:
             sc = load_cluster_config(filename="server_config.json")
@@ -247,6 +263,8 @@ def main() -> int:
                 restart=not args.no_restart,
                 force=args.force,
                 exclude_coordinator=not args.include_coordinator,
+                new_root=args.set_root.strip(),
+                new_source_root=args.set_source_root.strip(),
             )
             success_count = 0
             fail_count = 0
@@ -351,6 +369,8 @@ def main() -> int:
                 timeout=args.timeout,
                 restart=not args.no_restart,
                 force=args.force,
+                new_root=args.set_root.strip(),
+                new_source_root=args.set_source_root.strip(),
             )
 
             relaunch_ok = args.no_restart or bool(res.get("relaunched"))
