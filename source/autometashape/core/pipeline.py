@@ -1273,11 +1273,15 @@ def run_reconstruction(
     # configured local network_path root over any coordinator drive/UNC string passed on CLI.
     # Never let an ambient HKCU Registry settings.network_path hijack standalone local runs.
     if not network_enable and (explicit_network_path or is_worker_cli) and Metashape is not None:
-        app_obj = getattr(Metashape, "app", None)
-        settings_obj = getattr(app_obj, "settings", None) if app_obj is not None else None
-        local_np = getattr(settings_obj, "network_path", None) if settings_obj is not None else None
-        if isinstance(local_np, str) and local_np.strip() and os.path.isdir(local_np.strip()):
-            network_path = os.path.normpath(local_np.strip())
+        env_worker_root = os.environ.get("AUTOMETASHAPE_WORKER_ROOT", "").strip()
+        if env_worker_root and os.path.isdir(env_worker_root):
+            network_path = os.path.normpath(env_worker_root)
+        else:
+            app_obj = getattr(Metashape, "app", None)
+            settings_obj = getattr(app_obj, "settings", None) if app_obj is not None else None
+            local_np = getattr(settings_obj, "network_path", None) if settings_obj is not None else None
+            if isinstance(local_np, str) and local_np.strip() and os.path.isdir(local_np.strip()):
+                network_path = os.path.normpath(local_np.strip())
 
     # Normalize paths and resolve relative paths against network_path if running on worker node
     if network_path:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from typing import Any
 
 from autometashape.cluster.config import get_default_config_path, load_cluster_config
@@ -53,16 +54,66 @@ def _is_rel_posix_subpath(rel_path: str) -> bool:
     return ".." not in val.split("/")
 
 
-def _get_worker_network_root(network_path: str = "") -> str:
-    """Resolve the active worker's cluster shared storage root."""
+def _derive_root_from_doc_path(doc_path: str, rel_psx: str) -> str:
+    """Derive the active worker's cluster root by stripping ``rel_psx`` from open ``doc.path``."""
+    raw_doc = (doc_path or "").strip()
+    clean_rel = (rel_psx or "").strip().replace("\\", "/").lstrip("/")
+    if not raw_doc or not _is_rel_posix_subpath(clean_rel):
+        return ""
+    dp_posix = raw_doc.replace("\\", "/")
+    suffix = "/" + clean_rel
+    matched = (
+        dp_posix.lower().endswith(suffix.lower())
+        if sys.platform == "win32" or dp_posix.startswith("//")
+        else dp_posix.endswith(suffix)
+    )
+    if not matched:
+        return ""
+    prefix = dp_posix[: -len(suffix)]
+    if not prefix:
+        return "/" if dp_posix.startswith("/") and not dp_posix.startswith("//") else ""
+    if os.name != "nt" and prefix.startswith("//"):
+        return prefix.rstrip("/")
+    return os.path.normpath(prefix)
+
+
+def _get_worker_network_root(network_path: str = "", rel_psx: str = "") -> str:
+    """Resolve the active worker's cluster shared storage root without stale Registry hijacking."""
+    raw_net = network_path.strip() if isinstance(network_path, str) else ""
+    raw_np = ""
+    raw_doc_path = ""
     if Metashape is not None:
         app = getattr(Metashape, "app", None)
+        doc = getattr(app, "document", None) if app is not None else None
+        raw_doc = getattr(doc, "path", "") if doc is not None else ""
+        if isinstance(raw_doc, str) and raw_doc.strip():
+            raw_doc_path = raw_doc.strip()
         settings = getattr(app, "settings", None) if app is not None else None
-        raw_np = getattr(settings, "network_path", "") if settings is not None else ""
-        if isinstance(raw_np, str) and raw_np.strip():
-            return os.path.normpath(raw_np.strip())
-    if network_path and network_path.strip():
-        return os.path.normpath(network_path.strip())
+        cand_np = getattr(settings, "network_path", "") if settings is not None else ""
+        if isinstance(cand_np, str) and cand_np.strip():
+            raw_np = cand_np.strip()
+
+    # 1. Live open doc.path stripped of rel_psx reflects metashape --worker --root accurately
+    derived = _derive_root_from_doc_path(raw_doc_path, rel_psx)
+    if derived:
+        return derived
+
+    # 2. Explicit supervisor env var (exported by launch_worker.py from worker_config.json)
+    env_root = os.environ.get("AUTOMETASHAPE_WORKER_ROOT", "").strip()
+    if env_root and os.path.isdir(env_root):
+        return os.path.normpath(env_root)
+
+    # 3. Reachable settings.network_path, then reachable coordinator payload network_path
+    if raw_np and os.path.isdir(raw_np):
+        return os.path.normpath(raw_np)
+    if raw_net and os.path.isdir(raw_net):
+        return os.path.normpath(raw_net)
+
+    # 4. Offline/mocked unit test fallback when paths do not exist on disk
+    if raw_net:
+        return os.path.normpath(raw_net)
+    if raw_np:
+        return os.path.normpath(raw_np)
     return ""
 
 
@@ -81,6 +132,7 @@ def _resolve_shared_images_dir(
     rel_images: str = "",
     network_path: str = "",
     source_rel: str = "",
+    rel_psx: str = "",
 ) -> str:
     """Resolve raw image folder on shared network storage so every centralized worker reads valid paths.
 
@@ -93,7 +145,7 @@ def _resolve_shared_images_dir(
         if os.path.isdir(cand_unc):
             return cand_unc
 
-    worker_root = _get_worker_network_root(network_path)
+    worker_root = _get_worker_network_root(network_path, rel_psx=rel_psx)
     if worker_root and _is_rel_posix_subpath(rel_images):
         cand_net = os.path.normpath(os.path.join(worker_root, *rel_images.strip("/").split("/")))
         if os.path.isdir(cand_net):
@@ -156,7 +208,7 @@ def _resolve_centralized_psx_and_doc(
 
     app = getattr(Metashape, "app", None)
     doc = getattr(app, "document", None) if app is not None else None
-    worker_root = _get_worker_network_root(network_path)
+    worker_root = _get_worker_network_root(network_path, rel_psx=rel_psx)
     psx_abs = ""
     raw_doc_path = getattr(doc, "path", "") if doc is not None else ""
     if isinstance(raw_doc_path, str) and raw_doc_path.strip():
@@ -263,9 +315,15 @@ def _reconcile_chunk_key_inplace(
     return _select_chunk_by_key(doc, target_chunk_key)
 
 
-def _resolve_status_path(status_file: str, rel_status: str, network_path: str, psx_abs: str) -> str:
+def _resolve_status_path(
+    status_file: str,
+    rel_status: str,
+    network_path: str,
+    psx_abs: str,
+    rel_psx: str = "",
+) -> str:
     """Resolve active ``_autometashape_status.json`` path on shared storage."""
-    worker_root = _get_worker_network_root(network_path)
+    worker_root = _get_worker_network_root(network_path, rel_psx=rel_psx)
     resolved = _resolve_under_worker_root(rel_status, status_file, worker_root)
     if resolved:
         return resolved
@@ -310,15 +368,16 @@ def run_centralized_ingest_stage(
     from autometashape.core.pipeline import _apply_rolling_shutter_to_chunk, _set_chunk_meta
 
     doc, chunk, psx_abs = _resolve_centralized_psx_and_doc(rel_psx, network_path, target_chunk_key)
-    worker_root = _get_worker_network_root(network_path)
+    worker_root = _get_worker_network_root(network_path, rel_psx=rel_psx)
     eff_output_dir = _resolve_under_worker_root(rel_output, output_dir, worker_root)
     eff_images_dir = _resolve_shared_images_dir(
         images_dir=images_dir,
         rel_images=rel_images,
         network_path=network_path,
         source_rel=source_rel,
+        rel_psx=rel_psx,
     )
-    eff_status = _resolve_status_path(status_file, rel_status, network_path, psx_abs)
+    eff_status = _resolve_status_path(status_file, rel_status, network_path, psx_abs, rel_psx=rel_psx)
     if eff_status:
         set_active_status_file(eff_status)
     try:
@@ -542,9 +601,9 @@ def run_centralized_post_align_stage(
 
     _ensure_worker_discrete_gpu()
     doc, chunk, psx_abs = _resolve_centralized_psx_and_doc(rel_psx, network_path, target_chunk_key)
-    worker_root = _get_worker_network_root(network_path)
+    worker_root = _get_worker_network_root(network_path, rel_psx=rel_psx)
     eff_output_dir = _resolve_under_worker_root(rel_output, output_dir, worker_root)
-    eff_status = _resolve_status_path(status_file, rel_status, network_path, psx_abs)
+    eff_status = _resolve_status_path(status_file, rel_status, network_path, psx_abs, rel_psx=rel_psx)
     if eff_status:
         set_active_status_file(eff_status)
     try:
@@ -609,6 +668,7 @@ def run_centralized_post_align_stage(
                         rel_images=rel_images,
                         network_path=network_path,
                         source_rel=source_rel,
+                        rel_psx=rel_psx,
                     )
                 except Exception:
                     pass
@@ -690,7 +750,7 @@ def run_centralized_finalize_stage(
     **_extra: Any,
 ) -> dict[str, Any]:
     """Centralized terminal RunScript stage: write model georef sidecars and finalize status telemetry."""
-    worker_root = _get_worker_network_root(network_path)
+    worker_root = _get_worker_network_root(network_path, rel_psx=rel_psx)
     georef_files: list[str] = []
     if (model_georef and model_georef.get("crs_wkt")) or (shifted_georef and shifted_georef.get("crs_wkt")):
         eff_out = _resolve_under_worker_root(rel_output, output_dir, worker_root)
@@ -718,7 +778,7 @@ def run_centralized_finalize_stage(
                 shifted_georef=shifted_georef,
             )
     fallback_psx = _resolve_under_worker_root(rel_psx, "", worker_root) if rel_psx else ""
-    eff_status = _resolve_status_path(status_file, rel_status, network_path, fallback_psx)
+    eff_status = _resolve_status_path(status_file, rel_status, network_path, fallback_psx, rel_psx=rel_psx)
     if eff_status:
         set_active_status_file(eff_status)
     try:

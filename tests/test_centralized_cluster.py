@@ -841,6 +841,99 @@ class TestCentralizedSubmissionAndSupervisorDispatch(unittest.TestCase):
             self.assertIsNone(dispatched[0]["worker_limit"])
             self.assertGreater(dispatched[0]["n_tasks"], 1)
 
+    def test_centralized_worker_network_root_ignores_stale_registry_network_path(self) -> None:
+        """Verify live doc.path and reachable network_path beat stale Metashape.app.settings.network_path."""
+        with tempfile.TemporaryDirectory() as td:
+            active_root = os.path.join(td, "DATA")
+            stale_existing = os.path.join(td, "stale_existing")
+            stale_missing = os.path.join(td, "deleted_catp_share")
+            img_dir = os.path.join(active_root, "leman", "images")
+            out_dir = os.path.join(active_root, "leman", "Result_Centralized")
+            os.makedirs(img_dir, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+            os.makedirs(stale_existing, exist_ok=True)
+            with open(os.path.join(img_dir, "DJI_001.JPG"), "wb") as f:
+                f.write(b"jpg")
+
+            psx_abs = os.path.join(out_dir, "leman.psx")
+            rel_psx = "leman/Result_Centralized/leman.psx"
+
+            # Case 1: Deleted settings.network_path with empty doc.path falls back to reachable payload network_path
+            ms_missing_reg = SimpleNamespace(
+                app=SimpleNamespace(
+                    document=SimpleNamespace(path=""),
+                    settings=SimpleNamespace(network_path=stale_missing),
+                )
+            )
+            with (
+                patch.object(cs_mod, "Metashape", ms_missing_reg),
+                patch.dict(os.environ, {"AUTOMETASHAPE_WORKER_ROOT": ""}, clear=False),
+            ):
+                self.assertEqual(
+                    cs_mod._get_worker_network_root(active_root, rel_psx=rel_psx),
+                    os.path.normpath(active_root),
+                )
+
+            # Case 2: Live open doc.path overrides even a STILL-EXISTING stale settings.network_path
+            ms_existing_stale = SimpleNamespace(
+                app=SimpleNamespace(
+                    document=SimpleNamespace(path=psx_abs),
+                    settings=SimpleNamespace(network_path=stale_existing),
+                )
+            )
+            with (
+                patch.object(cs_mod, "Metashape", ms_existing_stale),
+                patch.dict(os.environ, {"AUTOMETASHAPE_WORKER_ROOT": ""}, clear=False),
+            ):
+                self.assertEqual(
+                    cs_mod._get_worker_network_root(active_root, rel_psx=rel_psx),
+                    os.path.normpath(active_root),
+                )
+
+            # Case 3: run_centralized_ingest_stage writes status to active_root, not stale_existing or stale_missing
+            stub_ch = SimpleNamespace(key=0, label="Chunk", cameras=[], meta={})
+            stub_ch.addPhotos = lambda paths: [
+                stub_ch.cameras.append(SimpleNamespace(key=i, transform=None, enabled=True)) for i in range(len(paths))
+            ]
+            doc_obj = SimpleNamespace(
+                path=psx_abs,
+                read_only=False,
+                chunk=stub_ch,
+                chunks=[stub_ch],
+                save=lambda *_a: None,
+                remove=lambda *_a: None,
+            )
+            ms_ingest = SimpleNamespace(
+                app=SimpleNamespace(
+                    document=doc_obj,
+                    settings=SimpleNamespace(network_path=stale_missing),
+                )
+            )
+            fake_pipe = SimpleNamespace(
+                _apply_rolling_shutter_to_chunk=MagicMock(return_value=(1, 0)),
+                _get_chunk_meta=lambda ch, k: str(ch.meta.get(k, "")).strip(),
+                _set_chunk_meta=lambda ch, k, v: ch.meta.__setitem__(k, v),
+            )
+            with (
+                patch.object(cs_mod, "Metashape", ms_ingest),
+                patch.dict(os.environ, {"AUTOMETASHAPE_WORKER_ROOT": ""}, clear=False),
+                patch.dict(sys.modules, {"autometashape.core.pipeline": fake_pipe}),
+                patch.object(cs_mod, "filter_image_quality", return_value=0),
+                patch.object(cs_mod, "sanitize_camera_gps"),
+                patch.object(cs_mod, "normalize_flight_takeoff_z0", return_value={"anchor_z0": 10.0}),
+            ):
+                cs_mod.run_centralized_ingest_stage(
+                    images_dir=img_dir,
+                    rel_images="leman/images",
+                    rel_psx=rel_psx,
+                    output_dir=out_dir,
+                    rel_output="leman/Result_Centralized",
+                    network_path=active_root,
+                    rel_status="leman/Result_Centralized/_autometashape_status.json",
+                )
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "_autometashape_status.json")))
+            self.assertFalse(os.path.exists(stale_missing))
+
 
 if __name__ == "__main__":
     unittest.main()

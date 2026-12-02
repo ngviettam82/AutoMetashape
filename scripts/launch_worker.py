@@ -634,6 +634,8 @@ def _execute_worker_lifecycle(args: argparse.Namespace) -> int:
             target_dir = os.path.join(user_profile, "Documents", "AutoMetashape")
 
     worker_env["AUTOMETASHAPE_DIR"] = target_dir
+    if root_path:
+        worker_env["AUTOMETASHAPE_WORKER_ROOT"] = root_path
     if source_root:
         worker_env["AUTOMETASHAPE_SOURCE_ROOT"] = source_root
     else:
